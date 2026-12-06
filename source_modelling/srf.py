@@ -158,8 +158,8 @@ class Segments(Sequence):
 
         Returns
         -------
-        int
-            The nth segment in the SRF.
+        pd.DataFrame
+            The points of the nth segment in the SRF.
         """
         if not isinstance(index, int):
             # NOTE: We are not covering this in test coverage because
@@ -199,7 +199,7 @@ class SrfFile:
     version : str
         The version of this SrfFile
     header : pd.DataFrame
-        A list of SrfSegment objects representing the header of the SRF file.
+        A dataframe describing the planes (segments) in the SRF file.
         The columns of the header are:
 
         - elon: The centre longitude of the plane.
@@ -259,7 +259,7 @@ class SrfFile:
         Parameters
         ----------
         srf_ffp : Path | str | Buffer
-            Either a path-like pointing to a file, or a buffer containg raw SRF bytes.
+            Either a path-like pointing to a file, or a buffer containing raw SRF bytes.
 
         Returns
         -------
@@ -344,7 +344,7 @@ class SrfFile:
 
         Parameters
         ----------
-        srf_ffp : Path
+        srf_ffp : str | Path
             The path to the output SRF.
 
         """
@@ -552,7 +552,7 @@ class SrfFile:
 
         Parameters
         ----------
-        include_slip_time_function : bool, default False
+        include_slip_time_function : bool, default True
             If True, include the slip time functions as well as the
             slip summaries in the SRF. Slower.
 
@@ -766,13 +766,13 @@ def read_srf(srf_ffp: Path | str | Buffer) -> SrfFile:
 
     Parameters
     ----------
-    srf_ffp : Path
-        The filepath of the SRF file.
+    srf_ffp : Path | str | Buffer
+        The filepath of the SRF file, or a buffer containing raw SRF bytes.
 
     Returns
     -------
     SrfFile
-        The filepath of the SRF file.
+        The parsed SRF file.
     """
     return SrfFile.from_file(srf_ffp)
 
@@ -782,7 +782,7 @@ def write_srf(srf_ffp: str | Path, srf: SrfFile) -> None:
 
     Parameters
     ----------
-    srf_ffp : Path
+    srf_ffp : str | Path
         The filepath to write the srf object to.
     srf : SrfFile
         The SRF object.
