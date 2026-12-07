@@ -5,12 +5,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qcore import coordinates
+from qcore import coordinates, geo
 from source_modelling import parse_utils
 from source_modelling.stoch import (
     StochFile,
     StochHeader,
     StochPlane,
+    _plane_from_header,
     _read_stoch_header,
     _read_stoch_plane,
 )
@@ -587,6 +588,95 @@ def test_read_stoch_header_rejects_float_for_int_field():
 def test_dump_empty_stoch_file_raises():
     """Dumping a StochFile with no planes is refused and writes nothing."""
     handle = io.StringIO()
-    with pytest.raises(ValueError, match="Cannot dump empty stoch file"):
+    with pytest.raises(ValueError) as excinfo:
         StochFile([]).dump(handle)
+    assert str(excinfo.value) == "Cannot dump empty stoch file"
     assert handle.getvalue() == ""
+
+
+def test_arrays_are_read_as_float32(sample_stoch_file: Path):
+    """Slip, rise and trup arrays are float32, matching the FloatArray2D alias."""
+    (plane,) = StochFile.from_file(sample_stoch_file).data
+    for array in (plane.slip, plane.rise, plane.trup):
+        assert array.dtype == np.float32
+    # Values are stored at single precision, not double.
+    assert plane.rise[0, 0] == np.float32(0.1)
+    assert float(plane.rise[0, 0]) != 0.1
+
+
+@pytest.mark.parametrize(
+    "contents, message",
+    [
+        ("", "Unexpected end of file while reading n_planes"),
+        ("many", 'Expecting int (n_planes), got: "many"'),
+        ("2.5", 'Expecting int (n_planes), got: "2.5"'),
+        ("0", "Expected positive integer number of planes, received: 0."),
+        ("-1", "Expected positive integer number of planes, received: -1."),
+    ],
+)
+def test_stoch_file_invalid_plane_count(tmp_path: Path, contents: str, message: str):
+    """A missing, non-integer or non-positive plane count is rejected by name."""
+    stoch_filepath = tmp_path / "bad_count.stoch"
+    stoch_filepath.write_text(contents)
+    with pytest.raises(parse_utils.ParseError) as excinfo:
+        StochFile.from_file(stoch_filepath)
+    assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize(
+    "arrays, message",
+    [
+        ("1.0 2.0 3.0", "Expected 4 values for slip, got 3"),
+        ("1.0 2.0 3.0 4.0 0.1 0.2", "Expected 4 values for rise, got 2"),
+        ("1.0 2.0 3.0 4.0 0.1 0.2 0.3 0.4", "Expected 4 values for trup, got 0"),
+    ],
+)
+def test_truncated_array_names_the_array(tmp_path: Path, arrays: str, message: str):
+    """A plane truncated inside an array reports which array and how many values."""
+    stoch_filepath = tmp_path / "truncated.stoch"
+    stoch_filepath.write_text(
+        "1\n174.5 -41.3 2 2 1.0 1.0 45 60 90 0.5 2.5 1.5\n" + arrays
+    )
+    with pytest.raises(parse_utils.ParseError) as excinfo:
+        StochFile.from_file(stoch_filepath)
+    assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize("strike", [0, 45, 150, 255, 303])
+def test_plane_trace_follows_great_circle_to_its_end(strike: int):
+    """The trace's NZTM heading is that of the great circle from the top-centre
+    to the end of the trace (half the plane length away along strike).
+
+    A long plane far from the NZTM central meridian makes the heading depend
+    measurably on the distance used for the great-circle correction.
+    """
+    header = StochHeader(166.5, -46.5, 400, 3, 1.0, 2.0, strike, 45, 90, 0.5, 0, 0)
+    plane = _plane_from_header(header)
+
+    top_centre = np.array([header.latitude, header.longitude])
+    trace_end = np.array(geo.ll_shift(*top_centre, 200.0, strike))
+    expected = coordinates.wgs_depth_to_nztm(trace_end) - coordinates.wgs_depth_to_nztm(
+        top_centre
+    )
+    expected_heading = np.degrees(np.arctan2(expected[1], expected[0]))
+
+    trace = plane.bounds[1, :2] - plane.bounds[0, :2]
+    heading = np.degrees(np.arctan2(trace[1], trace[0]))
+    assert (heading - expected_heading + 180) % 360 - 180 == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize("strike", [0, 45, 150, 255, 303, 350])
+def test_plane_dips_perpendicular_to_strike(strike: int):
+    """The down-dip edge is at right angles to the trace, on the right of strike."""
+    header = StochHeader(166.5, -46.5, 20, 3, 1.0, 2.0, strike, 45, 90, 0.5, 0, 0)
+    plane = _plane_from_header(header)
+    corners = plane.bounds
+    along = corners[1, :2] - corners[0, :2]
+    down = corners[3, :2] - corners[0, :2]
+    cos_angle = np.dot(along, down) / (np.linalg.norm(along) * np.linalg.norm(down))
+    assert cos_angle == pytest.approx(0, abs=1e-9)
+    # Right-hand rule: dip direction is strike + 90, i.e. a clockwise turn in
+    # (northing, easting) coordinates.
+    assert along[0] * down[1] - along[1] * down[0] > 0
+    # The projected width is the full down-dip width times cos(dip).
+    assert np.linalg.norm(down) == pytest.approx(6000 * np.cos(np.radians(45)))
