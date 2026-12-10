@@ -1903,3 +1903,243 @@ def test_closest_point_between_sources_does_not_stall_on_an_edge_seed():
     )
     assert distance < 14.6e3
 
+
+# Non-NZ projected CRSs: Santiago, Chile in UTM zone 19S and Los Angeles,
+# USA in UTM zone 11N. NZTM would scale lengths there by ~1.5.
+NON_NZ_CRS_CASES = [
+    pytest.param(np.array([-33.45, -70.66, 10.0]), 32719, id="chile-utm19s"),
+    pytest.param(np.array([34.05, -118.25, 10.0]), 32611, id="california-utm11n"),
+]
+
+
+@pytest.mark.parametrize("centroid, epsg", NON_NZ_CRS_CASES)
+def test_plane_geometry_in_non_nz_crs(centroid: np.ndarray, epsg: int):
+    """Length, width, strike and dip are correct in a local (non-NZTM) CRS."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    plane = Plane.from_centroid_strike_dip(
+        centroid, dip=30, length=20, width=10, strike=20, dip_dir=110, crs=crs
+    )
+    assert plane.crs == crs
+    assert plane.length == pytest.approx(20)
+    assert plane.width == pytest.approx(10)
+    assert plane.dip == pytest.approx(30)
+    assert plane.area == pytest.approx(200)
+    assert plane.centroid == pytest.approx(centroid * np.array([1, 1, 1000]))
+
+    # Compare against geodesics on the WGS84 ellipsoid, independent of
+    # the projection. UTM scale error is below 0.1% near the zone centre.
+    corners = plane.corners
+    geod = pyproj.Geod(ellps="WGS84")
+    strike_azimuth, _, top_edge = geod.inv(
+        corners[0, 1], corners[0, 0], corners[1, 1], corners[1, 0]
+    )
+    dip_azimuth, _, surface_width = geod.inv(
+        corners[0, 1], corners[0, 0], corners[-1, 1], corners[-1, 0]
+    )
+    assert top_edge / 1000 == pytest.approx(plane.length, rel=1e-3)
+    assert surface_width / 1000 == pytest.approx(plane.projected_width, rel=1e-3)
+    assert plane.strike == pytest.approx(strike_azimuth % 360, abs=0.01)
+    assert plane.dip_dir == pytest.approx(dip_azimuth % 360, abs=0.01)
+    # The requested bearings are honoured at the centroid, and read back at
+    # the top-left corner, where the meridian convergence is slightly different.
+    assert plane.strike == pytest.approx(20, abs=0.1)
+    assert plane.dip_dir == pytest.approx(110, abs=0.1)
+
+
+@pytest.mark.parametrize("centroid, epsg", NON_NZ_CRS_CASES)
+def test_projected_trace_in_non_nz_crs(centroid: np.ndarray, epsg: int):
+    """A grid-north trace dipping grid-east gives the expected grid bearings."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    origin = sources._wgs_depth_to_projected(centroid[:2], crs)
+    trace = np.array([origin, origin + np.array([0.0, 12000.0])])
+    plane = Plane.from_projected_trace(trace, 2, 12, 45, dip_dir_grid=90, crs=crs)
+
+    assert plane.crs == crs
+    assert plane.strike_grid == pytest.approx(0)
+    assert plane.dip_dir_grid == pytest.approx(90)
+    assert plane.dip == pytest.approx(45)
+    assert plane.length == pytest.approx(12)
+    assert plane.width == pytest.approx(10 * np.sqrt(2))
+    # (easting, northing, depth): the bottom edge is 10 km east of the top.
+    assert plane.bounds[-1] - plane.bounds[0] == pytest.approx([10000, 0, 10000])
+    assert plane.corners[0, :2] == pytest.approx(centroid[:2])
+
+    fault = Fault.from_trace_points(
+        sources._projected_to_wgs_depth(trace, crs), 2, 12, 45, dip_dir_grid=90, crs=crs
+    )
+    assert fault.crs == crs
+    assert fault.bounds == pytest.approx(plane.bounds)
+
+
+@pytest.mark.parametrize("centroid, epsg", NON_NZ_CRS_CASES)
+def test_point_in_non_nz_crs(centroid: np.ndarray, epsg: int):
+    crs = pyproj.CRS.from_epsg(epsg)
+    point = Point.from_lat_lon_depth(
+        centroid, crs=crs, length_m=100, width_m=100, strike=0, dip=90, dip_dir=0
+    )
+    assert point.crs == crs
+    assert point.coordinates == pytest.approx(centroid)
+    assert json.loads(point.geojson)["coordinates"] == pytest.approx(centroid[1::-1])
+    offset = sources._projected_to_wgs_depth(point.bounds + [3000.0, 4000.0, 0.0], crs)
+    assert point.rrup_distance(offset) == pytest.approx(5000)
+    assert point.rjb_distance(offset) == pytest.approx(5000)
+
+
+def test_plane_geojson_in_non_nz_crs():
+    crs = pyproj.CRS.from_epsg(32719)
+    plane = Plane.from_centroid_strike_dip(
+        np.array([-33.45, -70.66, 10.0]), 30, 20, 10, strike=20, crs=crs
+    )
+    ring = np.array(json.loads(plane.geojson)["coordinates"][0])
+    assert ring[:-1] == pytest.approx(plane.corners[:, 1::-1])
+
+
+@pytest.mark.parametrize("epsg", [4326, 4167])
+def test_source_rejects_geographic_crs(epsg: int):
+    crs = pyproj.CRS.from_epsg(epsg)
+    with pytest.raises(ValueError, match="projected CRS"):
+        Point(np.array([172.0, -43.0, 0.0]), 1, 1, 0, 90, 0, crs=crs)
+    with pytest.raises(ValueError, match="projected CRS"):
+        Plane.from_corners(_vertical_plane().corners, crs=crs)
+
+
+def test_transformers_are_cached_per_crs():
+    first = sources._transformers(pyproj.CRS.from_epsg(32719))
+    assert sources._transformers(pyproj.CRS.from_epsg(32719)) is first
+    assert sources._transformers(sources.DEFAULT_CRS) is not first
+
+
+def _utm_plane(offset_m: float = 0.0) -> Plane:
+    crs = pyproj.CRS.from_epsg(32759)  # UTM zone 59S, covers Canterbury
+    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]), crs)
+    trace = np.array([origin, origin + [0.0, 10000.0]]) + [offset_m, 0.0]
+    return Plane.from_projected_trace(trace, 0, 10, 60, dip_dir_grid=90, crs=crs)
+
+
+def _nztm_plane() -> Plane:
+    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    trace = np.array([origin, origin + [0.0, 10000.0]]) + [20000.0, 0.0]
+    return Plane.from_projected_trace(trace, 0, 10, 60, dip_dir_grid=90)
+
+
+def test_mixed_crs_sources_are_rejected():
+    utm, nztm = _utm_plane(), _nztm_plane()
+    points = np.array([[-43.45, 172.7]])
+    with pytest.raises(ValueError, match="same CRS"):
+        Fault([utm, nztm])
+    with pytest.raises(ValueError, match="same CRS"):
+        sources.closest_point_between_sources(utm, nztm)
+    with pytest.raises(ValueError, match="same CRS"):
+        sources.closest_points_beneath(utm, nztm, 1.0)
+    with pytest.raises(ValueError, match="same CRS"):
+        multi_fault_rx_ry_distance([utm, nztm], points)
+    with pytest.raises(ValueError, match="same CRS"):
+        sources.ry0_distance([utm, nztm], points)
+    with pytest.raises(ValueError, match="same CRS"):
+        sources.absorb_planes(utm, nztm)
+
+
+def test_same_crs_sources_are_accepted():
+    a, b = _utm_plane(), _utm_plane(20000.0)
+    point_a, point_b = sources.closest_point_between_sources(a, b)
+    distance = np.linalg.norm(
+        sources._wgs_depth_to_projected(
+            a.fault_coordinates_to_wgs_depth_coordinates(point_a), a.crs
+        )
+        - sources._wgs_depth_to_projected(
+            b.fault_coordinates_to_wgs_depth_coordinates(point_b), b.crs
+        )
+    )
+    # Parallel planes dipping 60 degrees east, offset 20 km east.
+    assert distance == pytest.approx(20000 * np.sin(np.radians(60)), rel=1e-3)
+    assert sources.absorb_planes(a, b).crs == a.crs
+
+
+def test_deprecated_plane_bearing_aliases():
+    plane = _nztm_plane()
+    with pytest.warns(DeprecationWarning, match="strike_grid"):
+        assert plane.strike_nztm == plane.strike_grid
+    with pytest.warns(DeprecationWarning, match="dip_dir_grid"):
+        assert plane.dip_dir_nztm == plane.dip_dir_grid
+    fault = Fault([plane])
+    with pytest.warns(DeprecationWarning, match="dip_dir_grid"):
+        assert fault.dip_dir_nztm == fault.dip_dir_grid
+
+
+def test_deprecated_from_nztm_trace_keeps_northing_easting_order():
+    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    trace = np.array([origin, origin + [3000.0, 10000.0]])
+    expected = Plane.from_projected_trace(trace, 1, 11, 50, dip_dir_grid=100)
+    with pytest.warns(DeprecationWarning, match="from_projected_trace"):
+        plane = Plane.from_nztm_trace(
+            trace_points_nztm=trace[:, ::-1],
+            dtop=1,
+            dbottom=11,
+            dip=50,
+            dip_dir_nztm=100,
+        )
+    assert plane.bounds == pytest.approx(expected.bounds)
+    assert plane.crs == sources.DEFAULT_CRS
+
+    expected = Plane.from_projected_trace(trace, 1, 11, 50, dip_dir=100)
+    with pytest.warns(DeprecationWarning, match="from_projected_trace"):
+        plane = Plane.from_nztm_trace(trace[:, ::-1], 1, 11, 50, dip_dir=100)
+    assert plane.bounds == pytest.approx(expected.bounds)
+
+
+def test_deprecated_from_centroid_strike_dip_keywords():
+    centroid = np.array([-43.5, 172.6, 5.0])
+    expected = Plane.from_centroid_strike_dip(
+        centroid, 45, 10, 5, strike_grid=30, dip_dir_grid=100
+    )
+    with pytest.warns(DeprecationWarning) as record:
+        plane = Plane.from_centroid_strike_dip(
+            centroid, 45, 10, 5, strike_nztm=30, dip_dir_nztm=100
+        )
+    messages = {str(warning.message) for warning in record}
+    assert messages == {
+        "strike_nztm is deprecated, use strike_grid instead.",
+        "dip_dir_nztm is deprecated, use dip_dir_grid instead.",
+    }
+    assert plane.bounds == pytest.approx(expected.bounds)
+
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="strike_grid or strike_nztm"),
+    ):
+        Plane.from_centroid_strike_dip(
+            centroid, 45, 10, 5, strike_grid=30, strike_nztm=30
+        )
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="dip_dir_grid or dip_dir_nztm"),
+    ):
+        Plane.from_centroid_strike_dip(
+            centroid, 45, 10, 5, strike_grid=30, dip_dir_grid=100, dip_dir_nztm=100
+        )
+
+
+def test_deprecated_from_trace_points_keyword():
+    trace = np.array([[-43.5, 172.6], [-43.4, 172.65], [-43.3, 172.65]])
+    expected = Fault.from_trace_points(trace, 0, 10, 60, dip_dir_grid=100)
+    with pytest.warns(DeprecationWarning, match="dip_dir_grid"):
+        fault = Fault.from_trace_points(trace, 0, 10, 60, dip_dir_nztm=100)
+    assert fault.bounds == pytest.approx(expected.bounds)
+
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="dip_dir_grid or dip_dir_nztm"),
+    ):
+        Fault.from_trace_points(trace, 0, 10, 60, dip_dir_grid=100, dip_dir_nztm=100)
+
+
+def test_bounds_are_easting_northing_depth():
+    """``bounds`` is (easting, northing, depth), checked against pyproj."""
+    lat, lon, depth = -43.5, 172.6, 1000.0
+    point = Point.from_lat_lon_depth(
+        np.array([lat, lon, depth]), length_m=1, width_m=1, strike=0, dip=90, dip_dir=0
+    )
+    easting, northing = pyproj.Transformer.from_crs(
+        4326, 2193, always_xy=True
+    ).transform(lon, lat)
+    assert point.bounds == pytest.approx([easting, northing, depth])
