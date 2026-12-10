@@ -13,6 +13,7 @@ import shapely
 
 from qcore import coordinates, geo
 from source_modelling import parse_utils, srf
+from source_modelling.sources import Plane
 
 SRF_DIR = Path(__file__).parent / "srfs"
 
@@ -22,6 +23,19 @@ requires_hdf5 = pytest.mark.skipif(
     or importlib.util.find_spec("h5netcdf") is None,
     reason="needs source-modelling[hdf5]",
 )
+
+
+def spherical_strike(plane: Plane) -> float:
+    """The plane strike as a spherical great-circle bearing.
+
+    ``Plane.strike`` is the WGS84 ellipsoidal azimuth (grid bearing plus
+    meridian convergence). Header strikes in these files use the spherical
+    great-circle convention of the legacy tools, which differs by up to
+    ~0.2 degrees, so the plane geometry is compared in that convention.
+    """
+    return coordinates.nztm_bearing_to_great_circle_bearing(
+        plane.corners[0, :2], plane.length, plane.strike_grid
+    )
 
 
 def test_christchurch_srf():
@@ -124,7 +138,7 @@ def test_christchurch_srf():
         assert header["wid"] == pytest.approx(plane.width, abs=0.01)
         assert header["len"] == pytest.approx(plane.length, abs=0.01)
         assert header["dip"] == pytest.approx(plane.dip, abs=0.1)
-        assert header["stk"] == pytest.approx(plane.strike, abs=0.1)
+        assert header["stk"] == pytest.approx(spherical_strike(plane), abs=0.1)
         assert header["dtop"] == pytest.approx(plane.corners[0, -1] / 1000, abs=0.1)
 
 
@@ -516,7 +530,9 @@ def test_planes_nstk_1_strike_recovered(stk: float):
     """
     plane = _nstk_1_srf(stk).planes[0]
 
-    assert (plane.strike - stk + 180) % 360 - 180 == pytest.approx(0, abs=0.1)
+    assert (spherical_strike(plane) - stk + 180) % 360 - 180 == pytest.approx(
+        0, abs=0.1
+    )
     assert plane.length == pytest.approx(10.0, abs=1e-3)
 
 

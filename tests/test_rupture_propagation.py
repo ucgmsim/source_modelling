@@ -635,8 +635,8 @@ def test_jump_points_from_rupture_tree_min_depth(
             length=10,
             width=10,
             dtop=0,
-            strike_nztm=0,
-            dip_dir_nztm=270,
+            strike_grid=0,
+            dip_dir_grid=270,
         ),
         "B": sources.Plane.from_centroid_strike_dip(
             np.array([-41.2865, 174.8762]),
@@ -644,8 +644,8 @@ def test_jump_points_from_rupture_tree_min_depth(
             length=10,
             width=10,
             dtop=0,
-            strike_nztm=0,
-            dip_dir_nztm=90,
+            strike_grid=0,
+            dip_dir_grid=90,
         ),
     }
 

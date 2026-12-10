@@ -38,7 +38,9 @@ def test_rx_ry(bounds: np.ndarray, t: float, u: float) -> None:
 
     assume(segment_length > 1e-7)
 
-    norm = np.array([-qr[1], qr[0]]) / segment_length
+    # Unit normal to the right of (clockwise from) the strike direction in
+    # (easting, northing) coordinates, where Rx is positive.
+    norm = np.array([qr[1], -qr[0]]) / segment_length
 
     point = q + t * qr + u * norm
 
@@ -325,8 +327,8 @@ def test_trial_strike_vector_invariants(
         p2 = points[j % len(points)]
         assert dist_sq >= np.sum((p1 - p2) ** 2) - 1e-7
 
-    # Invariant: Canonical orientation (NZTM x-axis/Easting is index 1)
-    assert b[1] >= a[1]
+    # Invariant: Canonical orientation (easting is index 0)
+    assert b[0] >= a[0]
 
 
 def test_strike_corrected_directions_flips_appropriately() -> None:
@@ -559,7 +561,7 @@ def test_ry0_vectorised(multi_fault: bool) -> None:
 def _gc2_t_u(
     trace_points: np.ndarray, points: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Calculate GC2 (T, U) for two-point traces in NZTM (northing, easting)."""
+    """Calculate GC2 (T, U) for two-point traces in (easting, northing) coordinates."""
     trace_indices = np.arange(0, len(trace_points) + 1, 2)
     trace_points = gc2_distances.strike_corrected_traces(trace_points, trace_indices)
     rx, ry = gc2_distances.segment_rx_ry(trace_points, points)
@@ -574,11 +576,11 @@ def test_strike_corrected_traces_reverses_discordant_trace() -> None:
     trace_points = np.array(
         [
             [0.0, 0.0],
-            [0.0, 20.0],
-            [0.0, 20.0],
-            [1.0, 19.0],
-            [0.0, 40.0],
-            [0.0, 30.0],
+            [20.0, 0.0],
+            [20.0, 0.0],
+            [19.0, 1.0],
+            [40.0, 0.0],
+            [30.0, 0.0],
         ]
     )
     trace_indices = np.array([0, 4, 6])
@@ -591,9 +593,9 @@ def test_strike_corrected_traces_reverses_discordant_trace() -> None:
 
 def test_multi_trace_t_u_invariant_to_discordant_trace_order() -> None:
     """Test that reversing a trace's point order does not change T and U."""
-    concordant = np.array([[0.0, 0.0], [0.0, 15.0], [0.0, 20.0], [5.0, 30.0]])
-    discordant = np.array([[0.0, 0.0], [0.0, 15.0], [5.0, 30.0], [0.0, 20.0]])
-    points = np.array([[3.0, -10.0], [-4.0, 5.0], [2.0, 15.0], [-6.0, 40.0]])
+    concordant = np.array([[0.0, 0.0], [15.0, 0.0], [20.0, 0.0], [30.0, 5.0]])
+    discordant = np.array([[0.0, 0.0], [15.0, 0.0], [30.0, 5.0], [20.0, 0.0]])
+    points = np.array([[-10.0, 3.0], [5.0, -4.0], [15.0, 2.0], [40.0, -6.0]])
 
     t_concordant, u_concordant = _gc2_t_u(concordant, points)
     t_discordant, u_discordant = _gc2_t_u(discordant, points)
@@ -606,8 +608,8 @@ def test_multi_trace_t_u_invariant_to_discordant_trace_order() -> None:
 
 def test_multi_trace_u_origin_at_back_of_nominal_strike() -> None:
     """Test that U = 0 at the start of a westward striking system."""
-    trace_points = np.array([[0.0, 30.0], [0.0, 20.0], [0.0, 10.0], [0.0, 0.0]])
-    points = np.array([[0.0, 30.0], [0.0, 25.0], [0.0, 5.0]])
+    trace_points = np.array([[30.0, 0.0], [20.0, 0.0], [10.0, 0.0], [0.0, 0.0]])
+    points = np.array([[30.0, 0.0], [25.0, 0.0], [5.0, 0.0]])
 
     _, u = _gc2_t_u(trace_points, points)
 

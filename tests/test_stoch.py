@@ -7,6 +7,7 @@ import pytest
 
 from qcore import coordinates
 from source_modelling import parse_utils
+from source_modelling.sources import Plane
 from source_modelling.stoch import (
     StochFile,
     StochHeader,
@@ -16,6 +17,19 @@ from source_modelling.stoch import (
 )
 
 STOCH_PATH = Path("tests") / "stoch" / "realisation.stoch"
+
+
+def spherical_strike(plane: Plane) -> float:
+    """The plane strike as a spherical great-circle bearing.
+
+    ``Plane.strike`` is the WGS84 ellipsoidal azimuth (grid bearing plus
+    meridian convergence). Header strikes in these files use the spherical
+    great-circle convention of the legacy tools, which differs by up to
+    ~0.2 degrees, so the plane geometry is compared in that convention.
+    """
+    return coordinates.nztm_bearing_to_great_circle_bearing(
+        plane.corners[0, :2], plane.length, plane.strike_grid
+    )
 
 
 @pytest.fixture
@@ -198,7 +212,7 @@ def test_stoch_file_properties(sample_stoch_file: Path):
     assert planes[0].width == pytest.approx(2)
     assert planes[0].dip == pytest.approx(60)
     assert planes[0].length == pytest.approx(3)
-    assert planes[0].strike == pytest.approx(45, abs=0.1)
+    assert spherical_strike(planes[0]) == pytest.approx(45, abs=0.1)
 
 
 def test_multiple_planes(sample_stoch_file_multi_plane: Path):
@@ -305,7 +319,7 @@ def test_planes_anchor_top_centre(tmp_path: Path, strike: int, dip: int):
     assert plane.width == pytest.approx(4.5)
     assert plane.dip == pytest.approx(dip)
     if dip != 90:  # a vertical plane's strike is only defined up to 180 degrees
-        assert plane.strike == pytest.approx(strike, abs=0.1)
+        assert spherical_strike(plane) == pytest.approx(strike, abs=0.1)
     assert plane.top_m == pytest.approx(800)
     assert plane.bottom_m == pytest.approx(800 + 4500 * np.sin(np.radians(dip)))
 
