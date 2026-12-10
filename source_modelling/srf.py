@@ -693,6 +693,8 @@ class SrfFile:
                     * np.array([1, 1, 1000])
                 )
                 dip_direction = (next - top) / 2
+                # qcore gives NZTM (northing, easting, depth); Plane bounds
+                # are (easting, northing, depth).
                 planes.append(
                     Plane(
                         np.array(
@@ -702,7 +704,7 @@ class SrfFile:
                                 bottom - strike_direction + dip_direction,
                                 bottom + strike_direction + dip_direction,
                             ]
-                        )
+                        )[:, [1, 0, 2]]
                     )
                 )
             elif ndip == 1:
@@ -757,7 +759,9 @@ class SrfFile:
                 # └─────────────────┘
                 # the difference (corners - interior) / 2 is half the distance
                 # between patch centres, distance between patch centre and patch corners.
-                planes.append(Plane(corners + (corners - interior) / 2))
+                # qcore gives NZTM (northing, easting, depth); Plane bounds
+                # are (easting, northing, depth).
+                planes.append(Plane((corners + (corners - interior) / 2)[:, [1, 0, 2]]))
         return planes
 
 

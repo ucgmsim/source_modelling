@@ -26,9 +26,15 @@ def segment_rx_ry(
     ----------
     bounds : np.ndarray
         Bounds for n segments, an array of compatible shape to (m, 2,
-        2) = (num_segments, num_trace_points, x & y).
+        2) = (num_segments, num_trace_points, easting & northing).
     points : np.ndarray
-        Points to measure rx and ry. Has shape (n, 2).
+        Points to measure rx and ry, in (easting, northing) order. Has
+        shape (n, 2).
+
+    Notes
+    -----
+    Rx is positive for points to the right of (clockwise from) the
+    segment strike direction, i.e. on the hanging wall side.
 
     Returns
     -------
@@ -56,7 +62,8 @@ def segment_rx_ry(
 
     rx = np.linalg.norm(points[np.newaxis, :, :] - closest_point, axis=-1)
 
-    sign = np.sign(qp[..., 1] * qr[..., 0] - qp[..., 0] * qr[..., 1])
+    # Positive to the right of strike in (easting, northing) coordinates.
+    sign = np.sign(qp[..., 0] * qr[..., 1] - qp[..., 1] * qr[..., 0])
     rx *= sign
 
     ry = t * np.sqrt(dot_qr_qr)
@@ -347,7 +354,7 @@ def trial_strike_vector(trace_endpoints: np.ndarray) -> tuple[np.ndarray, np.nda
     Parameters
     ----------
     trace_endpoints : np.ndarray
-        The trace endpoints of the rupture.
+        The trace endpoints of the rupture, in (easting, northing) order.
 
     Returns
     -------
@@ -356,8 +363,8 @@ def trial_strike_vector(trace_endpoints: np.ndarray) -> tuple[np.ndarray, np.nda
         east direction.
     """
     a, b = antipodal_points(trace_endpoints)
-    # NZTM (y, x) coordinate system, b east of a ideally.
-    if b[1] < a[1]:
+    # (easting, northing) coordinate system, b east of a ideally.
+    if b[0] < a[0]:
         a, b = b, a
     return a, b
 
