@@ -30,13 +30,25 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
+import pyproj
 import shapely
 
 import source_modelling
-from qcore import coordinates, geo
+from source_modelling.crs import (
+    grid_bearing,
+    grid_to_true_bearing,
+    projected_to_wgs_depth,
+)
 
 if TYPE_CHECKING:
     import geopandas as gpd
+
+CFM_CRS = pyproj.CRS.from_epsg(2193)
+"""pyproj.CRS: The CRS of the CFM traces (EPSG:2193, NZTM2000).
+
+The CFM is New Zealand data and stays in NZTM whatever the CRS of the
+sources it is compared with. Traces are in (easting, northing) order.
+"""
 
 
 class NodalPlane(NamedTuple):
@@ -227,7 +239,7 @@ class CommunityFault:
     """Represents a community fault with various attributes."""
 
     trace: shapely.LineString
-    """The trace of the fault."""
+    """The trace of the fault, in NZTM (EPSG:2193) (easting, northing)."""
     fault_status: FaultStatus
     """The status of the fault."""
     name: str
@@ -287,8 +299,8 @@ def load_community_fault_model(
     """
 
     def feature_trace(feature: dict) -> shapely.LineString:
-        # GeoJSON stores (x=easting, y=northing); traces are (northing, easting).
-        points = np.array(feature["geometry"]["coordinates"], dtype=float)[:, ::-1]
+        # GeoJSON stores (x=easting, y=northing), the order of the traces.
+        points = np.array(feature["geometry"]["coordinates"], dtype=float)
         strike = line_segment_strike(points[0], points[-1])
         try:
             compass_direction = CompassDirection[feature["properties"]["Dip_dir"]]
@@ -396,12 +408,8 @@ def community_fault_model_as_geodataframe() -> "gpd.GeoDataFrame":
         raise
 
     model = get_community_fault_model()
-
-    # Swap traces from (northing, easting) to (x=easting, y=northing) as required by EPSG:2193
-    for fault in model:
-        fault.trace = shapely.transform(fault.trace, lambda coord: coord[:, ::-1])
     return gpd.GeoDataFrame(
-        [vars(fault) for fault in model], geometry="trace", crs="EPSG:2193"
+        [vars(fault) for fault in model], geometry="trace", crs=CFM_CRS
     ).set_index("name")
 
 
@@ -497,29 +505,23 @@ def line_segment_strike(point_a: npt.ArrayLike, point_b: npt.ArrayLike) -> float
     Parameters
     ----------
     point_a : npt.ArrayLike
-        The first point of the line segment.
+        The first point of the line segment, in NZTM (EPSG:2193)
+        (easting, northing).
     point_b : npt.ArrayLike
-        The second point of the line segment.
+        The second point of the line segment, in NZTM (EPSG:2193)
+        (easting, northing).
 
     Returns
     -------
     float
-        The strike of the line segment.
+        The strike of the line segment: the true (WGS84) bearing of the
+        direction from ``point_a`` to ``point_b``, evaluated at ``point_a``,
+        in degrees in [0, 360).
     """
-    point_a = np.asarray(point_a)
-    point_b = np.asarray(point_b)
-
-    return float(
-        coordinates.nztm_bearing_to_great_circle_bearing(
-            coordinates.nztm_to_wgs_depth(point_a),
-            float(np.linalg.norm(point_b - point_a) / 1000),
-            geo.oriented_bearing_wrt_normal(
-                np.array([1, 0, 0]),
-                np.append(
-                    point_b - point_a,
-                    0,
-                ),
-                np.array([0, 0, 1]),
-            ),
-        )
+    point_a = np.asarray(point_a, dtype=float)
+    point_b = np.asarray(point_b, dtype=float)
+    return grid_to_true_bearing(
+        projected_to_wgs_depth(point_a, CFM_CRS),
+        grid_bearing(point_b - point_a),
+        CFM_CRS,
     )
