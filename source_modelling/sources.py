@@ -49,6 +49,30 @@ _WGS84 = pyproj.CRS.from_epsg(4326)
 
 
 @functools.cache
+def _transformers_for_srs(
+    srs: str,
+) -> tuple[pyproj.Transformer, pyproj.Transformer]:
+    """Build the (WGS84 to CRS, CRS to WGS84) transformers for a CRS string.
+
+    Parameters
+    ----------
+    srs : str
+        The string form of the projected CRS (:attr:`pyproj.CRS.srs`).
+
+    Returns
+    -------
+    to_projected : pyproj.Transformer
+        Transformer from WGS84 (lon, lat) to the CRS (easting, northing).
+    to_wgs84 : pyproj.Transformer
+        Transformer from the CRS (easting, northing) to WGS84 (lon, lat).
+    """
+    crs = pyproj.CRS.from_user_input(srs)
+    return (
+        pyproj.Transformer.from_crs(_WGS84, crs, always_xy=True),
+        pyproj.Transformer.from_crs(crs, _WGS84, always_xy=True),
+    )
+
+
 def _transformers(
     crs: pyproj.CRS,
 ) -> tuple[pyproj.Transformer, pyproj.Transformer]:
@@ -71,13 +95,32 @@ def _transformers(
     to_wgs84 : pyproj.Transformer
         Transformer from ``crs`` (easting, northing) to WGS84 (lon, lat).
     """
-    return (
-        pyproj.Transformer.from_crs(_WGS84, crs, always_xy=True),
-        pyproj.Transformer.from_crs(crs, _WGS84, always_xy=True),
-    )
+    # The cache key is ``crs.srs`` (the string the CRS was made from) and
+    # not the CRS. Hashing a pyproj.CRS serialises it to WKT, about 13 us
+    # for every lookup, which made closest_point_between_sources 1.5x
+    # slower than with qcore's module-level transformers (239 ms against
+    # 159 ms for five pairs of three-point faults). Reading ``srs`` takes
+    # about 30 ns.
+    return _transformers_for_srs(crs.srs)
 
 
 @functools.cache
+def _proj_for_srs(srs: str) -> pyproj.Proj:
+    """Build the :class:`pyproj.Proj` for a CRS string.
+
+    Parameters
+    ----------
+    srs : str
+        The string form of the projected CRS (:attr:`pyproj.CRS.srs`).
+
+    Returns
+    -------
+    pyproj.Proj
+        The projection for the CRS.
+    """
+    return pyproj.Proj(pyproj.CRS.from_user_input(srs))
+
+
 def _proj(crs: pyproj.CRS) -> pyproj.Proj:
     """Return a cached :class:`pyproj.Proj` for a CRS.
 
@@ -91,7 +134,8 @@ def _proj(crs: pyproj.CRS) -> pyproj.Proj:
     pyproj.Proj
         The projection for ``crs``.
     """
-    return pyproj.Proj(crs)
+    # Keyed on ``crs.srs`` for the same reason as _transformers.
+    return _proj_for_srs(crs.srs)
 
 
 def _validate_crs(crs: pyproj.CRS | str | int) -> pyproj.CRS:
