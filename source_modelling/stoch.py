@@ -185,14 +185,14 @@ def _read_stoch_plane(handle: TextIO) -> StochPlane:
     return StochPlane(header, slip, rise, trup)
 
 
-def _plane_from_header(header: StochHeader, crs: pyproj.CRS = DEFAULT_CRS) -> Plane:
+def _plane_from_header(header: StochHeader, crs: pyproj.CRS) -> Plane:
     """Build the plane a stoch header describes, anchored at its top-centre.
 
     Parameters
     ----------
     header : StochHeader
         The stoch plane header.
-    crs : pyproj.CRS, default EPSG:2193
+    crs : pyproj.CRS
         The projected CRS of the plane.
 
     Returns
@@ -289,6 +289,8 @@ class StochFile:
         parse_utils.ParseError
             If the number of planes specified in the file is not a positive
             integer, or if the file contains truncated or malformed data.
+        ValueError
+            If ``crs`` is not a projected CRS.
         """
         filename = Path(filename)
         with open(filename, "r") as handle:

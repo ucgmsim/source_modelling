@@ -10,6 +10,7 @@ import scipy as sp
 from hypothesis import strategies as st
 from networkx.algorithms.tree import mst
 
+from qcore import coordinates
 from source_modelling import rupture_propagation, sources
 from source_modelling.crs import DEFAULT_CRS
 
@@ -969,8 +970,6 @@ def test_distance_between_measures_in_source_crs():
 
 def test_distance_between_default_crs_unchanged():
     """In EPSG:2193 the distance is the NZTM distance qcore computed."""
-    from qcore import coordinates
-
     a = _point(-41.2865, 174.7762, 1000.0, DEFAULT_CRS)
     b = _point(-41.3, 174.8, 3000.0, DEFAULT_CRS)
     distance = rupture_propagation.distance_between(

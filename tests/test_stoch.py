@@ -402,13 +402,13 @@ def test_stoch_non_nz_crs_geometry(
     _, _, strike_spacing = geod.inv(
         patches[:, :-1, 1], patches[:, :-1, 0], patches[:, 1:, 1], patches[:, 1:, 0]
     )
-    np.testing.assert_allclose(strike_spacing, 2000, rtol=1e-3)
+    assert strike_spacing == pytest.approx(2000, rel=1e-3)
     _, _, dip_spacing = geod.inv(
         patches[:-1, :, 1], patches[:-1, :, 0], patches[1:, :, 1], patches[1:, :, 0]
     )
-    np.testing.assert_allclose(dip_spacing, 750, rtol=1e-3)
-    np.testing.assert_allclose(
-        np.diff(patches[:, :, 2], axis=0), 1500 * np.sin(np.radians(60))
+    assert dip_spacing == pytest.approx(750, rel=1e-3)
+    assert np.diff(patches[:, :, 2], axis=0) == pytest.approx(
+        1500 * np.sin(np.radians(60))
     )
 
 

@@ -70,8 +70,6 @@ def source_to_gsf_dataframe(
     # Planes smaller than resolution / 2 still get one patch along that axis.
     nxs = [max(1, round(plane.length / resolution)) for plane in segments]
     nys = [max(1, round(plane.width / resolution)) for plane in segments]
-    # The patches are laid out in the CRS of the source, so sub_dx and sub_dy
-    # are lengths in that CRS.
     meshgrids = [
         plane.patch_centres(nx, ny) for plane, nx, ny in zip(segments, nxs, nys)
     ]
