@@ -31,15 +31,12 @@ def segment_rx_ry(
         Points to measure rx and ry, in (easting, northing) order. Has
         shape (n, 2).
 
-    Notes
-    -----
-    Rx is positive for points to the right of (clockwise from) the
-    segment strike direction, i.e. on the hanging wall side.
-
     Returns
     -------
     rx : np.ndarray
-        The Rx distance measure, an array of shape (m, n).
+        The Rx distance measure, an array of shape (m, n). Rx is
+        positive for points to the right of (clockwise from) the segment
+        strike direction, which is the hanging wall side.
     ry : np.ndarray
         The Ry distance measure, an array of shape (m, n).
     """
