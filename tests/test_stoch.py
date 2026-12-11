@@ -3,11 +3,11 @@ import multiprocessing
 from pathlib import Path
 
 import numpy as np
+import pyproj
 import pytest
 
-from qcore import coordinates
 from source_modelling import parse_utils
-from source_modelling.sources import Plane
+from source_modelling.crs import DEFAULT_CRS, wgs_depth_to_projected
 from source_modelling.stoch import (
     StochFile,
     StochHeader,
@@ -17,19 +17,6 @@ from source_modelling.stoch import (
 )
 
 STOCH_PATH = Path("tests") / "stoch" / "realisation.stoch"
-
-
-def spherical_strike(plane: Plane) -> float:
-    """The plane strike as a spherical great-circle bearing.
-
-    ``Plane.strike`` is the WGS84 ellipsoidal azimuth (grid bearing plus
-    meridian convergence). Header strikes in these files use the spherical
-    great-circle convention of the legacy tools, which differs by up to
-    ~0.2 degrees, so the plane geometry is compared in that convention.
-    """
-    return coordinates.nztm_bearing_to_great_circle_bearing(
-        plane.corners[0, :2], plane.length, plane.strike_grid
-    )
 
 
 @pytest.fixture
@@ -212,7 +199,7 @@ def test_stoch_file_properties(sample_stoch_file: Path):
     assert planes[0].width == pytest.approx(2)
     assert planes[0].dip == pytest.approx(60)
     assert planes[0].length == pytest.approx(3)
-    assert spherical_strike(planes[0]) == pytest.approx(45, abs=0.1)
+    assert planes[0].strike == pytest.approx(45, abs=0.1)
 
 
 def test_multiple_planes(sample_stoch_file_multi_plane: Path):
@@ -298,7 +285,7 @@ def test_real_world_stoch():
     )
     for patches, plane_data in zip(stoch_file.patch_centres, stoch_file.data):
         assert patches.shape == (plane_data.header.ny, plane_data.header.nx, 3)
-        nztm_patches = coordinates.wgs_depth_to_nztm(patches)
+        nztm_patches = wgs_depth_to_projected(patches)
         dip_diff = np.linalg.norm(np.diff(nztm_patches, axis=0), axis=2)
         strike_diff = np.linalg.norm(np.diff(nztm_patches, axis=1), axis=2)
         assert dip_diff == pytest.approx(np.full_like(dip_diff, 2000))
@@ -319,18 +306,18 @@ def test_planes_anchor_top_centre(tmp_path: Path, strike: int, dip: int):
     assert plane.width == pytest.approx(4.5)
     assert plane.dip == pytest.approx(dip)
     if dip != 90:  # a vertical plane's strike is only defined up to 180 degrees
-        assert spherical_strike(plane) == pytest.approx(strike, abs=0.1)
+        assert plane.strike == pytest.approx(strike, abs=0.1)
     assert plane.top_m == pytest.approx(800)
     assert plane.bottom_m == pytest.approx(800 + 4500 * np.sin(np.radians(dip)))
 
-    top_centre = coordinates.wgs_depth_to_nztm(
+    top_centre = wgs_depth_to_projected(
         plane.fault_coordinates_to_wgs_depth_coordinates(np.array([0.5, 0.0]))
     )
-    header_point = coordinates.wgs_depth_to_nztm(np.array([-43.5, 172.5]))
+    header_point = wgs_depth_to_projected(np.array([-43.5, 172.5]))
     assert np.linalg.norm(top_centre[:2] - header_point) < 1.0  # metres
 
     # The centroid sits down dip of the header point by the projected half width.
-    centroid = coordinates.wgs_depth_to_nztm(plane.centroid)
+    centroid = wgs_depth_to_projected(plane.centroid)
     offset = np.linalg.norm(centroid[:2] - header_point)
     assert offset == pytest.approx(2250 * np.cos(np.radians(dip)), abs=1.0)
 
@@ -345,10 +332,83 @@ def test_patch_centres_hang_from_dtop(tmp_path: Path):
 
     # (ny, nx, 3): the middle of the first row is one cell down dip of the header point.
     assert patches[:, :, 2] == pytest.approx(np.array([[1500.0] * 3, [2500.0] * 3]))
-    top_row_middle = coordinates.wgs_depth_to_nztm(patches[0, 1])
-    header_point = coordinates.wgs_depth_to_nztm(np.array([-43.5, 172.5]))
+    top_row_middle = wgs_depth_to_projected(patches[0, 1])
+    header_point = wgs_depth_to_projected(np.array([-43.5, 172.5]))
     assert np.linalg.norm(top_row_middle[:2] - header_point) == pytest.approx(
         1000 * np.cos(np.radians(30)), abs=1.0
+    )
+
+
+def test_stoch_default_crs(sample_stoch_file: Path):
+    """Without a crs argument, planes are in EPSG:2193 as before."""
+    stoch_file = StochFile.from_file(sample_stoch_file)
+    assert stoch_file.crs == DEFAULT_CRS
+    assert stoch_file.crs.to_epsg() == 2193
+    assert all(plane.crs == DEFAULT_CRS for plane in stoch_file.planes)
+
+
+def test_stoch_rejects_geographic_crs(sample_stoch_file: Path):
+    with pytest.raises(ValueError, match="projected CRS"):
+        StochFile.from_file(sample_stoch_file, crs=pyproj.CRS.from_epsg(4326))
+
+
+# Santiago, Chile in UTM zone 19S and Los Angeles, USA in UTM zone 11N. NZTM
+# would scale lengths there by ~1.5.
+NON_NZ_STOCH = [
+    pytest.param(-70.66, -33.45, 32719, id="chile-utm19s"),
+    pytest.param(-118.25, 34.05, 32611, id="california-utm11n"),
+]
+
+
+@pytest.mark.parametrize("longitude, latitude, epsg", NON_NZ_STOCH)
+@pytest.mark.parametrize("strike", [30, 150, 303])
+def test_stoch_non_nz_crs_geometry(
+    tmp_path: Path, longitude: float, latitude: float, epsg: int, strike: int
+):
+    """Planes and patches in a local UTM CRS agree with WGS84 geodesics."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    stoch_filepath = tmp_path / "stoch_file"
+    stoch_filepath.write_text(
+        f"1\n{longitude} {latitude} 4 3 2.0 1.5 {strike} 60 90 0.8 0.0 2.0\n"
+        + "1.0 " * 36
+    )
+    stoch_file = StochFile.from_file(stoch_filepath, crs=crs)
+    assert stoch_file.crs == crs
+    (plane,) = stoch_file.planes
+    (patches,) = stoch_file.patch_centres
+    assert plane.crs == crs
+    geod = pyproj.Geod(ellps="WGS84")
+
+    # The header point is the top centre of the plane.
+    top_centre = plane.fault_coordinates_to_wgs_depth_coordinates(np.array([0.5, 0.0]))
+    _, _, offset = geod.inv(longitude, latitude, top_centre[1], top_centre[0])
+    assert offset < 1.0  # metres
+    assert top_centre[2] == pytest.approx(800)
+
+    # The top edge is 8 km long and points along the header strike. UTM
+    # scale error is below 0.1% near the zone centre.
+    corners = plane.corners
+    azimuth, _, length = geod.inv(
+        corners[0, 1], corners[0, 0], corners[1, 1], corners[1, 0]
+    )
+    assert length == pytest.approx(8000, rel=1e-3)
+    assert (azimuth - strike + 180) % 360 - 180 == pytest.approx(0, abs=0.1)
+    assert plane.strike == pytest.approx(strike, abs=0.1)
+    assert plane.dip == pytest.approx(60)
+
+    # Patches are dx = 2 km apart along strike and dy = 1.5 km down dip
+    # (1.5 cos 60 = 0.75 km horizontally, 1.5 sin 60 km vertically).
+    assert patches.shape == (3, 4, 3)
+    _, _, strike_spacing = geod.inv(
+        patches[:, :-1, 1], patches[:, :-1, 0], patches[:, 1:, 1], patches[:, 1:, 0]
+    )
+    np.testing.assert_allclose(strike_spacing, 2000, rtol=1e-3)
+    _, _, dip_spacing = geod.inv(
+        patches[:-1, :, 1], patches[:-1, :, 0], patches[1:, :, 1], patches[1:, :, 0]
+    )
+    np.testing.assert_allclose(dip_spacing, 750, rtol=1e-3)
+    np.testing.assert_allclose(
+        np.diff(patches[:, :, 2], axis=0), 1500 * np.sin(np.radians(60))
     )
 
 

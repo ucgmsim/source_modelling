@@ -7,6 +7,14 @@ high frequency inputs in seismic modelling. It includes classes for
 representing stochastic planes and associated metadata. See the
 wiki[0]_ for a description of the stoch file format.
 
+A stoch file stores WGS84 latitudes and longitudes and true (geodetic)
+strikes, but no projected CRS. ``StochFile.planes`` and
+``StochFile.patch_centres`` are built in the projected CRS ``StochFile.crs``,
+EPSG:2193 (NZTM) unless another is passed to ``StochFile.from_file``. Use a
+CRS with little scale distortion over the rupture, for example the local UTM
+zone outside New Zealand. See :mod:`source_modelling.crs` for the
+conventions.
+
 References
 ----------
 .. [0] https://wiki.canterbury.ac.nz/display/QuakeCore/File+Formats+Used+In+Ground+Motion+Simulation#FileFormatsUsedInGroundMotionSimulation-Stochformat
@@ -17,10 +25,16 @@ from pathlib import Path
 from typing import IO, NamedTuple, Self, TextIO, cast
 
 import numpy as np
+import pyproj
 from numpy.typing import NDArray
 
-from qcore import coordinates, grid
 from source_modelling import parse_utils
+from source_modelling.crs import (
+    DEFAULT_CRS,
+    true_to_grid_bearing,
+    validate_crs,
+    wgs_depth_to_projected,
+)
 from source_modelling.sources import Plane
 
 # Type aliases for NumPy arrays with specific shapes and dtypes
@@ -171,13 +185,15 @@ def _read_stoch_plane(handle: TextIO) -> StochPlane:
     return StochPlane(header, slip, rise, trup)
 
 
-def _plane_from_header(header: StochHeader) -> Plane:
+def _plane_from_header(header: StochHeader, crs: pyproj.CRS = DEFAULT_CRS) -> Plane:
     """Build the plane a stoch header describes, anchored at its top-centre.
 
     Parameters
     ----------
     header : StochHeader
         The stoch plane header.
+    crs : pyproj.CRS, default EPSG:2193
+        The projected CRS of the plane.
 
     Returns
     -------
@@ -188,22 +204,23 @@ def _plane_from_header(header: StochHeader) -> Plane:
     length = header.dx * header.nx
     width = header.dy * header.ny
     top_centre = np.array([header.latitude, header.longitude])
-    strike_nztm = coordinates.great_circle_bearing_to_nztm_bearing(
-        top_centre, length / 2, header.strike
-    )
-    strike_rad = np.radians(strike_nztm)
-    # NZTM coordinates are (northing, easting), in metres.
-    half_trace = 1000 * length / 2 * np.array([np.cos(strike_rad), np.sin(strike_rad)])
-    top_centre_nztm = coordinates.wgs_depth_to_nztm(top_centre)
+    # The header strike is a true bearing; convert it to a grid bearing with
+    # the convergence at the header point.
+    strike_grid = true_to_grid_bearing(top_centre, header.strike, crs)
+    strike_rad = np.radians(strike_grid)
+    # Projected coordinates are (easting, northing), in metres.
+    half_trace = 1000 * length / 2 * np.array([np.sin(strike_rad), np.cos(strike_rad)])
+    top_centre_projected = wgs_depth_to_projected(top_centre, crs)
     vertical = np.isclose(header.dip, 90)
-    trace_nztm = np.vstack([top_centre_nztm - half_trace, top_centre_nztm + half_trace])
-    # Plane.from_projected_trace takes (easting, northing) coordinates.
     return Plane.from_projected_trace(
-        trace_nztm[:, ::-1],
+        np.vstack(
+            [top_centre_projected - half_trace, top_centre_projected + half_trace]
+        ),
         dtop=header.dtop,
         dbottom=header.dtop + width * np.sin(np.radians(header.dip)),
         dip=header.dip,
-        dip_dir_grid=0.0 if vertical else (strike_nztm + 90) % 360,
+        dip_dir_grid=0.0 if vertical else (strike_grid + 90) % 360,
+        crs=crs,
     )
 
 
@@ -232,8 +249,25 @@ class StochFile:
     data: list[StochPlane]
     """list[StochPlane]: The planes contained in this stoch file."""
 
+    crs: pyproj.CRS = DEFAULT_CRS
+    """pyproj.CRS: The projected CRS of ``planes`` and ``patch_centres``.
+
+    The stoch format does not record a CRS, so it is set by ``from_file``
+    or here. It is not written to disk.
+    """
+
+    def __post_init__(self) -> None:
+        """Check that the CRS is a projected CRS.
+
+        Raises
+        ------
+        ValueError
+            If ``crs`` is not a projected CRS.
+        """
+        self.crs = validate_crs(self.crs)
+
     @classmethod
-    def from_file(cls, filename: Path) -> Self:
+    def from_file(cls, filename: Path, *, crs: pyproj.CRS = DEFAULT_CRS) -> Self:
         """
         Initialise a StochFile instance by reading data from the specified file.
 
@@ -241,6 +275,9 @@ class StochFile:
         ----------
         filename : Path
             Path to the stochastic slip model file.
+        crs : pyproj.CRS, default EPSG:2193
+            The projected CRS of the planes and patch centres. The stoch
+            format does not record one.
 
         Returns
         -------
@@ -261,7 +298,7 @@ class StochFile:
                     f"Expected positive integer number of planes, received: {n_planes}."
                 )
             planes = [_read_stoch_plane(handle) for _ in range(n_planes)]
-            return cls(planes)
+            return cls(planes, crs=crs)
 
     def dump(self, handle: IO[str]) -> None:
         """Write a stoch file to a file-like object.
@@ -310,7 +347,7 @@ class StochFile:
         >>> planes = stoch_file.planes
         >>> print(f"Number of planes: {len(planes)}")
         """
-        return [_plane_from_header(plane.header) for plane in self.data]
+        return [_plane_from_header(plane.header, self.crs) for plane in self.data]
 
     @property
     def slip(self) -> list[FloatArray2D]:
@@ -347,17 +384,15 @@ class StochFile:
         >>> if len(patch_centers) > 0:
         ...     print(f"Patch centers array shape for the first plane: {patch_centers[0].shape}")
         """
-        result: list[CoordinateArray] = []
-        for plane_description, plane in zip(self.data, self.planes):
-            centers = grid.coordinate_patchgrid(
-                plane.corners[0],
-                plane.corners[1],
-                plane.corners[-1],
-                nx=plane_description.header.nx,
-                ny=plane_description.header.ny,
+        return [
+            cast(
+                CoordinateArray,
+                plane.patch_centres(
+                    plane_description.header.nx, plane_description.header.ny
+                ),
             )
-            result.append(cast(CoordinateArray, centers))
-        return result
+            for plane_description, plane in zip(self.data, self.planes)
+        ]
 
     @property
     def rise(self) -> list[FloatArray2D]:
