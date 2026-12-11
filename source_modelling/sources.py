@@ -19,11 +19,14 @@ source to have the same CRS.
 Bearings with the suffix ``_grid`` (``strike_grid``, ``dip_dir_grid``) are
 measured clockwise from grid north of the projected CRS. Bearings without
 a suffix (``strike``, ``dip_dir``) are measured clockwise from true north.
+
+The CRS conversions and their conventions live in
+:mod:`source_modelling.crs`. ``DEFAULT_CRS`` is re-exported here, so
+``sources.DEFAULT_CRS`` is the same object as ``crs.DEFAULT_CRS``.
 """
 
 import copy
 import dataclasses
-import functools
 import itertools
 import json
 import warnings
@@ -39,329 +42,19 @@ import shapely
 
 from qcore import geo
 from source_modelling import gc2_distances
+from source_modelling.crs import (
+    DEFAULT_CRS,
+    check_same_crs,
+    grid_bearing,
+    grid_to_true_bearing,
+    projected_to_wgs_depth,
+    transformers,
+    true_to_grid_bearing,
+    validate_crs,
+    wgs_depth_to_projected,
+)
 
 _KM_TO_M = 1000
-
-DEFAULT_CRS = pyproj.CRS.from_epsg(2193)
-"""pyproj.CRS: The default projected CRS of a source (EPSG:2193, NZTM2000)."""
-
-_WGS84 = pyproj.CRS.from_epsg(4326)
-
-
-@functools.cache
-def _transformers_for_srs(
-    srs: str,
-) -> tuple[pyproj.Transformer, pyproj.Transformer]:
-    """Build the (WGS84 to CRS, CRS to WGS84) transformers for a CRS string.
-
-    Parameters
-    ----------
-    srs : str
-        The string form of the projected CRS (:attr:`pyproj.CRS.srs`).
-
-    Returns
-    -------
-    to_projected : pyproj.Transformer
-        Transformer from WGS84 (lon, lat) to the CRS (easting, northing).
-    to_wgs84 : pyproj.Transformer
-        Transformer from the CRS (easting, northing) to WGS84 (lon, lat).
-    """
-    crs = pyproj.CRS.from_user_input(srs)
-    return (
-        pyproj.Transformer.from_crs(_WGS84, crs, always_xy=True),
-        pyproj.Transformer.from_crs(crs, _WGS84, always_xy=True),
-    )
-
-
-def _transformers(
-    crs: pyproj.CRS,
-) -> tuple[pyproj.Transformer, pyproj.Transformer]:
-    """Return the (WGS84 to ``crs``, ``crs`` to WGS84) transformers for a CRS.
-
-    The transformers are cached per CRS, because building one is far
-    slower than using one and some functions (for example
-    :func:`closest_point_between_sources`) convert coordinates inside an
-    optimisation loop.
-
-    Parameters
-    ----------
-    crs : pyproj.CRS
-        The projected CRS.
-
-    Returns
-    -------
-    to_projected : pyproj.Transformer
-        Transformer from WGS84 (lon, lat) to ``crs`` (easting, northing).
-    to_wgs84 : pyproj.Transformer
-        Transformer from ``crs`` (easting, northing) to WGS84 (lon, lat).
-    """
-    # The cache key is ``crs.srs`` (the string the CRS was made from) and
-    # not the CRS. Hashing a pyproj.CRS serialises it to WKT, about 13 us
-    # for every lookup, which made closest_point_between_sources 1.5x
-    # slower than with qcore's module-level transformers (239 ms against
-    # 159 ms for five pairs of three-point faults). Reading ``srs`` takes
-    # about 30 ns.
-    return _transformers_for_srs(crs.srs)
-
-
-@functools.cache
-def _proj_for_srs(srs: str) -> pyproj.Proj:
-    """Build the :class:`pyproj.Proj` for a CRS string.
-
-    Parameters
-    ----------
-    srs : str
-        The string form of the projected CRS (:attr:`pyproj.CRS.srs`).
-
-    Returns
-    -------
-    pyproj.Proj
-        The projection for the CRS.
-    """
-    return pyproj.Proj(pyproj.CRS.from_user_input(srs))
-
-
-def _proj(crs: pyproj.CRS) -> pyproj.Proj:
-    """Return a cached :class:`pyproj.Proj` for a CRS.
-
-    Parameters
-    ----------
-    crs : pyproj.CRS
-        The projected CRS.
-
-    Returns
-    -------
-    pyproj.Proj
-        The projection for ``crs``.
-    """
-    # Keyed on ``crs.srs`` for the same reason as _transformers.
-    return _proj_for_srs(crs.srs)
-
-
-def _validate_crs(crs: pyproj.CRS | str | int) -> pyproj.CRS:
-    """Convert a CRS-like value to a projected :class:`pyproj.CRS`.
-
-    Parameters
-    ----------
-    crs : pyproj.CRS | str | int
-        Anything :meth:`pyproj.CRS.from_user_input` accepts.
-
-    Returns
-    -------
-    pyproj.CRS
-        The CRS.
-
-    Raises
-    ------
-    ValueError
-        If the CRS is not a projected CRS.
-    """
-    crs = pyproj.CRS.from_user_input(crs)
-    if not crs.is_projected:
-        raise ValueError(f"Source CRS must be a projected CRS, got {crs.name!r}.")
-    return crs
-
-
-def _wgs_depth_to_projected(
-    wgs_depth_coordinates: npt.ArrayLike, crs: pyproj.CRS = DEFAULT_CRS
-) -> np.ndarray:
-    """Convert (lat, lon[, depth]) coordinates to projected coordinates.
-
-    Parameters
-    ----------
-    wgs_depth_coordinates : npt.ArrayLike
-        WGS84 coordinates with shape (2,), (3,), (n, 2) or (n, 3), in
-        (lat, lon) or (lat, lon, depth) order. Depth passes through
-        unchanged.
-    crs : pyproj.CRS, default EPSG:2193
-        The projected CRS.
-
-    Returns
-    -------
-    np.ndarray
-        Coordinates in (easting, northing) or (easting, northing, depth)
-        order, with the same shape as the input.
-
-    Raises
-    ------
-    ValueError
-        If the coordinates cannot be projected (for example lon, lat order
-        was given instead of lat, lon).
-
-    Examples
-    --------
-    >>> _wgs_depth_to_projected(np.array([-43.5320, 172.6366])).round(1)
-    array([1570636.7, 5180040.6])
-    """
-    wgs_depth_coordinates = np.asarray(wgs_depth_coordinates, dtype=np.float64)
-    to_projected, _ = _transformers(crs)
-    easting, northing = to_projected.transform(
-        wgs_depth_coordinates[..., 1], wgs_depth_coordinates[..., 0]
-    )
-    projected = wgs_depth_coordinates.copy()
-    projected[..., 0] = easting
-    projected[..., 1] = northing
-    if not np.all(np.isfinite(projected)):
-        raise ValueError(
-            "Latitude and longitude coordinates given are invalid"
-            " (did you input lon, lat instead of lat, lon?)"
-        )
-    return projected
-
-
-def _projected_to_wgs_depth(
-    projected_coordinates: npt.ArrayLike, crs: pyproj.CRS = DEFAULT_CRS
-) -> np.ndarray:
-    """Convert projected (easting, northing[, depth]) coordinates to WGS84.
-
-    Parameters
-    ----------
-    projected_coordinates : npt.ArrayLike
-        Projected coordinates with shape (2,), (3,), (n, 2) or (n, 3), in
-        (easting, northing) or (easting, northing, depth) order. Depth
-        passes through unchanged.
-    crs : pyproj.CRS, default EPSG:2193
-        The projected CRS.
-
-    Returns
-    -------
-    np.ndarray
-        Coordinates in (lat, lon) or (lat, lon, depth) order, with the
-        same shape as the input.
-
-    Raises
-    ------
-    ValueError
-        If the coordinates cannot be converted.
-
-    Examples
-    --------
-    >>> _projected_to_wgs_depth(np.array([1570636.7, 5180040.6])).round(4)
-    array([-43.532 , 172.6366])
-    """
-    projected_coordinates = np.asarray(projected_coordinates, dtype=np.float64)
-    _, to_wgs84 = _transformers(crs)
-    lon, lat = to_wgs84.transform(
-        projected_coordinates[..., 0], projected_coordinates[..., 1]
-    )
-    wgs = projected_coordinates.copy()
-    wgs[..., 0] = lat
-    wgs[..., 1] = lon
-    if not np.all(np.isfinite(wgs)):
-        raise ValueError(
-            "Projected coordinates given are invalid"
-            " (did you input northing, easting instead of easting, northing?)"
-        )
-    return wgs
-
-
-def _grid_bearing(direction: np.ndarray) -> float:
-    """Return the grid bearing of an (easting, northing[, depth]) direction.
-
-    Parameters
-    ----------
-    direction : np.ndarray
-        The direction vector. Only the first two components are used.
-
-    Returns
-    -------
-    float
-        The bearing clockwise from grid north, in degrees, in [0, 360).
-    """
-    bearing = float(np.degrees(np.arctan2(direction[0], direction[1])) % 360)
-    return 0.0 if bearing == 360.0 else bearing
-
-
-def _grid_convergence(lat_lon: np.ndarray, crs: pyproj.CRS) -> float:
-    """Return the meridian (grid) convergence of a CRS at a point.
-
-    Parameters
-    ----------
-    lat_lon : np.ndarray
-        The point, in (lat, lon[, depth]) order.
-    crs : pyproj.CRS
-        The projected CRS.
-
-    Returns
-    -------
-    float
-        The angle (degrees) to add to a grid bearing to obtain the true
-        bearing at ``lat_lon``.
-    """
-    factors = _proj(crs).get_factors(float(lat_lon[1]), float(lat_lon[0]))
-    return float(factors.meridian_convergence)
-
-
-def _grid_to_true_bearing(
-    lat_lon: np.ndarray, grid_bearing: float, crs: pyproj.CRS
-) -> float:
-    """Convert a grid bearing at a point to a true (geodetic) bearing.
-
-    Parameters
-    ----------
-    lat_lon : np.ndarray
-        The point, in (lat, lon[, depth]) order.
-    grid_bearing : float
-        Bearing clockwise from grid north (degrees).
-    crs : pyproj.CRS
-        The projected CRS.
-
-    Returns
-    -------
-    float
-        Bearing clockwise from true north (degrees), in [0, 360).
-    """
-    return float((grid_bearing + _grid_convergence(lat_lon, crs)) % 360)
-
-
-def _true_to_grid_bearing(
-    lat_lon: np.ndarray, true_bearing: float, crs: pyproj.CRS
-) -> float:
-    """Convert a true (geodetic) bearing at a point to a grid bearing.
-
-    Parameters
-    ----------
-    lat_lon : np.ndarray
-        The point, in (lat, lon[, depth]) order.
-    true_bearing : float
-        Bearing clockwise from true north (degrees).
-    crs : pyproj.CRS
-        The projected CRS.
-
-    Returns
-    -------
-    float
-        Bearing clockwise from grid north (degrees), in [0, 360).
-    """
-    return float((true_bearing - _grid_convergence(lat_lon, crs)) % 360)
-
-
-def _check_same_crs(*sources: "IsSource") -> pyproj.CRS:
-    """Check that every source has the same CRS.
-
-    Parameters
-    ----------
-    *sources : IsSource
-        The sources to check. At least one is required.
-
-    Returns
-    -------
-    pyproj.CRS
-        The common CRS.
-
-    Raises
-    ------
-    ValueError
-        If the sources do not all have the same CRS.
-    """
-    crs = sources[0].crs
-    for source in sources[1:]:
-        if source.crs != crs:
-            raise ValueError(
-                "Sources must have the same CRS, got"
-                f" {crs.name!r} and {source.crs.name!r}."
-            )
-    return crs
 
 
 def _geojson(geometry: shapely.Geometry, crs: pyproj.CRS) -> str:
@@ -379,7 +72,7 @@ def _geojson(geometry: shapely.Geometry, crs: pyproj.CRS) -> str:
     str
         The GeoJSON representation of the geometry.
     """
-    _, to_wgs84 = _transformers(crs)
+    _, to_wgs84 = transformers(crs)
     return shapely.to_geojson(
         shapely.transform(
             geometry,
@@ -460,7 +153,7 @@ class Point:
         ValueError
             If the CRS is not a projected CRS.
         """
-        self.crs = _validate_crs(self.crs)
+        self.crs = validate_crs(self.crs)
 
     @property
     def top_m(self) -> float:
@@ -511,15 +204,15 @@ class Point:
             The Point source representing this geometry.
 
         """
-        crs = _validate_crs(crs)
+        crs = validate_crs(crs)
         return cls(
-            bounds=_wgs_depth_to_projected(point_coordinates, crs), crs=crs, **kwargs
+            bounds=wgs_depth_to_projected(point_coordinates, crs), crs=crs, **kwargs
         )
 
     @property
     def coordinates(self) -> np.ndarray:
         """np.ndarray: The coordinates of the point in (lat, lon, depth) format. Depth is in metres."""
-        return _projected_to_wgs_depth(self.bounds, self.crs)
+        return projected_to_wgs_depth(self.bounds, self.crs)
 
     @property
     def length(self) -> float:
@@ -587,7 +280,7 @@ class Point:
         ValueError
             If the point is not near the source point.
         """
-        projected_coordinates = _wgs_depth_to_projected(wgs_depth_coordinates, self.crs)
+        projected_coordinates = wgs_depth_to_projected(wgs_depth_coordinates, self.crs)
         distance = np.abs(projected_coordinates - self.bounds).max() / _KM_TO_M
         if distance < self.length / 2 or np.isclose(distance, self.length / 2):
             return np.array([1 / 2, 1 / 2])  # Point is in the centre of the small patch
@@ -608,7 +301,7 @@ class Point:
             The rrup distance (in metres) between the point and the fault geometry.
         """
         return float(
-            np.linalg.norm(_wgs_depth_to_projected(point, self.crs) - self.bounds)
+            np.linalg.norm(wgs_depth_to_projected(point, self.crs) - self.bounds)
         )
 
     def rjb_distance(self, point: np.ndarray) -> float:
@@ -626,7 +319,7 @@ class Point:
             The Rjb distance (in metres) to the point.
         """
         return self.geometry.distance(
-            shapely.Point(_wgs_depth_to_projected(point, self.crs))
+            shapely.Point(wgs_depth_to_projected(point, self.crs))
         )
 
 
@@ -711,7 +404,7 @@ class Plane:
             If the bounds do not form a plane, or the CRS is not a
             projected CRS.
         """
-        self.crs = _validate_crs(self.crs)
+        self.crs = validate_crs(self.crs)
         self._check_bounds_form_plane()
 
         top_mask = np.isclose(self.bounds[:, 2], self.bounds[:, 2].min())
@@ -754,13 +447,13 @@ class Plane:
         Plane
             The plane source representing this geometry.
         """
-        crs = _validate_crs(crs)
-        return cls(_wgs_depth_to_projected(corners, crs), crs=crs)
+        crs = validate_crs(crs)
+        return cls(wgs_depth_to_projected(corners, crs), crs=crs)
 
     @property
     def corners(self) -> np.ndarray:
         """np.ndarray: The corners of the fault plane in (lat, lon, depth) format. The corners are in the same order as in ``bounds``."""
-        return _projected_to_wgs_depth(self.bounds, self.crs)
+        return projected_to_wgs_depth(self.bounds, self.crs)
 
     @property
     def length_m(self) -> float:
@@ -818,12 +511,12 @@ class Plane:
     @property
     def strike(self) -> float:
         """float: The true bearing of the strike direction of the fault (from north; in degrees)."""
-        return _grid_to_true_bearing(self.corners[0], self.strike_grid, self.crs)
+        return grid_to_true_bearing(self.corners[0], self.strike_grid, self.crs)
 
     @property
     def strike_grid(self) -> float:
         """float: The bearing of the strike direction of the fault from grid north of ``crs`` (in degrees)."""
-        return _grid_bearing(self.bounds[1] - self.bounds[0])
+        return grid_bearing(self.bounds[1] - self.bounds[0])
 
     @property
     def strike_nztm(self) -> float:
@@ -840,14 +533,14 @@ class Plane:
         if np.isclose(self.dip, 90):
             return 0.0
 
-        return _grid_to_true_bearing(self.corners[0], self.dip_dir_grid, self.crs)
+        return grid_to_true_bearing(self.corners[0], self.dip_dir_grid, self.crs)
 
     @property
     def dip_dir_grid(self) -> float:
         """float: The bearing of the dip direction from grid north of ``crs`` (in degrees)."""
         if np.isclose(self.dip, 90):
             return 0.0  # TODO: Is this right for this case?
-        return _grid_bearing(self.bounds[-1] - self.bounds[0])
+        return grid_bearing(self.bounds[-1] - self.bounds[0])
 
     @property
     def dip_dir_nztm(self) -> float:
@@ -937,7 +630,7 @@ class Plane:
         Plane
             The fault plane with the given parameters.
         """
-        crs = _validate_crs(crs)
+        crs = validate_crs(crs)
         if dip_dir is not None and dip_dir_grid is not None:
             raise ValueError("Must supply at most one of dip_dir or dip_dir_grid.")
 
@@ -952,8 +645,8 @@ class Plane:
             if np.isclose(dip, 90):
                 dip_dir_grid = 0
             else:
-                dip_dir_grid = _true_to_grid_bearing(
-                    _projected_to_wgs_depth(trace_points[0], crs), dip_dir, crs
+                dip_dir_grid = true_to_grid_bearing(
+                    projected_to_wgs_depth(trace_points[0], crs), dip_dir, crs
                 )
 
         if np.isclose(dip, 90) and dip_dir_grid != 0:
@@ -1115,7 +808,7 @@ class Plane:
         - Must supply at most one of `dip_dir` or `dip_dir_grid`.
         - If neither is supplied, `dip_dir` is assumed to be `strike + 90`.
         """
-        crs = _validate_crs(crs)
+        crs = validate_crs(crs)
         if strike_nztm is not None:
             _warn_deprecated("strike_nztm", "strike_grid")
             if strike_grid is not None:
@@ -1175,14 +868,14 @@ class Plane:
             )
 
         if strike_grid is None:
-            strike_grid = _true_to_grid_bearing(
+            strike_grid = true_to_grid_bearing(
                 centroid,
                 strike,  # type: ignore
                 crs,
             )
 
         if dip_dir_grid is None and dip_dir is not None:
-            dip_dir_grid = _true_to_grid_bearing(centroid, dip_dir, crs)
+            dip_dir_grid = true_to_grid_bearing(centroid, dip_dir, crs)
         elif dip_dir_grid is None:
             dip_dir_grid = strike_grid + 90
 
@@ -1213,7 +906,7 @@ class Plane:
             * np.array([length, projected_width])
             * _KM_TO_M
         )
-        centroid_projected = _wgs_depth_to_projected(np.asarray(centroid)[:2], crs)
+        centroid_projected = wgs_depth_to_projected(np.asarray(centroid)[:2], crs)
         corners = centroid_projected + basis @ np.array(
             [strike_direction, dip_direction]
         )
@@ -1260,7 +953,7 @@ class Plane:
         bottom_left = self.bounds[-1]
         frame = np.vstack((top_right - origin, bottom_left - origin))
 
-        return _projected_to_wgs_depth(origin + plane_coordinates @ frame, self.crs)
+        return projected_to_wgs_depth(origin + plane_coordinates @ frame, self.crs)
 
     def wgs_depth_coordinates_to_fault_coordinates(
         self,
@@ -1316,7 +1009,7 @@ class Plane:
             self.bounds[-1, :coordinate_length] - self.bounds[0, :coordinate_length]
         )
         offset = (
-            _wgs_depth_to_projected(global_coordinates[:coordinate_length], self.crs)
+            wgs_depth_to_projected(global_coordinates[:coordinate_length], self.crs)
             - self.bounds[0, :coordinate_length]
         )
         fault_local_coordinates, _, _, _ = np.linalg.lstsq(
@@ -1353,7 +1046,7 @@ class Plane:
         float
             The rrup distance (in metres) between the point and the fault geometry.
         """
-        points_projected = _wgs_depth_to_projected(np.atleast_2d(points), self.crs)
+        points_projected = wgs_depth_to_projected(np.atleast_2d(points), self.crs)
         frame = np.array(
             [self.bounds[1] - self.bounds[0], self.bounds[-1] - self.bounds[0]]
         )
@@ -1413,7 +1106,7 @@ class Plane:
         float
             The Rjb distance (in metres) to the points.
         """
-        points_projected = _wgs_depth_to_projected(np.atleast_2d(points), self.crs)
+        points_projected = wgs_depth_to_projected(np.atleast_2d(points), self.crs)
         rjb = np.atleast_1d(
             shapely.distance(self.geometry, shapely.points(points_projected))
         )
@@ -1439,7 +1132,7 @@ class Plane:
         """
 
         trace = self.bounds[:2, :2]
-        point = _wgs_depth_to_projected(point, self.crs)[..., :2]
+        point = wgs_depth_to_projected(point, self.crs)[..., :2]
         rx, ry = gc2_distances.segment_rx_ry(trace, point)
         return rx.squeeze(), ry.squeeze()
 
@@ -1598,7 +1291,7 @@ class Fault:
         if len(self.planes) <= 1:
             return
 
-        _check_same_crs(*self.planes)
+        check_same_crs(*self.planes)
 
         self._basic_consistency_checks()
         # We need to check that the plane given is a series of connected planes
@@ -1776,8 +1469,8 @@ class Fault:
                     "Must supply at most one of dip_dir_grid or dip_dir_nztm."
                 )
             dip_dir_grid = dip_dir_nztm
-        crs = _validate_crs(crs)
-        trace_points_projected = _wgs_depth_to_projected(trace_points, crs)
+        crs = validate_crs(crs)
+        trace_points_projected = wgs_depth_to_projected(trace_points, crs)
 
         n_planes = trace_points.shape[0] - 1
         return cls(
@@ -2005,7 +1698,7 @@ class Fault:
         float
             The Rjb distance (in metres) to the points.
         """
-        points_projected = _wgs_depth_to_projected(np.atleast_2d(points), self.crs)
+        points_projected = wgs_depth_to_projected(np.atleast_2d(points), self.crs)
         rjb = np.atleast_1d(
             shapely.distance(self.geometry, shapely.points(points_projected))
         )
@@ -2030,7 +1723,7 @@ class Fault:
             The generalised ry distance (in metres) between the faults and the points. Has shape (n,)
         """
         trace = self.trace[:, :2].reshape((-1, 2, 2))
-        point = _wgs_depth_to_projected(point, self.crs)[..., :2]
+        point = wgs_depth_to_projected(point, self.crs)[..., :2]
 
         rx, ry = gc2_distances.segment_rx_ry(trace, point)
         p_start = trace[:, 0, :]
@@ -2125,8 +1818,8 @@ def multi_fault_rx_ry_distance(
     ValueError
         If the faults do not all have the same CRS.
     """
-    crs = _check_same_crs(*faults)
-    point = _wgs_depth_to_projected(point[..., :2], crs)
+    crs = check_same_crs(*faults)
+    point = wgs_depth_to_projected(point[..., :2], crs)
     trace_points, trace_indices = _multi_fault_traces(faults)
     rx, ry = gc2_distances.segment_rx_ry(trace_points, point)
     return gc2_distances.multi_trace_rx_ry(trace_points, trace_indices, rx, ry)
@@ -2169,7 +1862,7 @@ def ry0_distance(
     if isinstance(faults, (Fault, Plane)):
         faults = [faults]
     faults = list(faults)
-    _check_same_crs(*faults)
+    check_same_crs(*faults)
 
     if len(faults) == 1:
         _, u = faults[0].rx_ry_distance(point)
@@ -2284,7 +1977,7 @@ def closest_point_between_sources(
     source_b_coordinates : np.ndarray
         The source-local coordinates of the closest point on source b.
     """
-    crs = _check_same_crs(source_a, source_b)
+    crs = check_same_crs(source_a, source_b)
 
     def fault_coordinate_distance(
         fault_coordinates: np.ndarray,
@@ -2295,9 +1988,9 @@ def closest_point_between_sources(
         source_b_global_coordinates = (
             source_b.fault_coordinates_to_wgs_depth_coordinates(fault_coordinates[2:])
         )
-        return _wgs_depth_to_projected(
+        return wgs_depth_to_projected(
             source_a_global_coordinates, crs
-        ) - _wgs_depth_to_projected(source_b_global_coordinates, crs)
+        ) - wgs_depth_to_projected(source_b_global_coordinates, crs)
 
     # We could use the named accessor here, but this method works with
     # both namedtuples or regular tuples, in case those are passed by
@@ -2325,13 +2018,13 @@ def closest_point_between_sources(
 
     seeds_a = seed_grid(CoordinateBounds(*source_a_coordinate_bounds))
     seeds_b = seed_grid(CoordinateBounds(*source_b_coordinate_bounds))
-    projected_a = _wgs_depth_to_projected(
+    projected_a = wgs_depth_to_projected(
         np.array(
             [source_a.fault_coordinates_to_wgs_depth_coordinates(p) for p in seeds_a]
         ),
         crs,
     )
-    projected_b = _wgs_depth_to_projected(
+    projected_b = wgs_depth_to_projected(
         np.array(
             [source_b.fault_coordinates_to_wgs_depth_coordinates(p) for p in seeds_b]
         ),
@@ -2451,7 +2144,7 @@ def absorb_planes(plane: Plane, other: Plane) -> Plane:
     ValueError
         If the planes do not have the same CRS.
     """
-    crs = _check_same_crs(plane, other)
+    crs = check_same_crs(plane, other)
     return Plane(np.vstack((plane.bounds[[0, -1]], other.bounds[[1, 2]])), crs=crs)
 
 

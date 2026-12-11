@@ -101,7 +101,7 @@ fault_plane = Plane.from_centroid_strike_dip(
 ```
 
 > [!IMPORTANT]
-> Every source has a projected coordinate reference system, `crs`, which is EPSG:2193 (NZTM) unless you give another. Its `bounds` are in that CRS in **(easting, northing, depth)** order, with depth in metres. Lengths, widths, areas, dips and distances are measured in the CRS, so NZTM gives wrong values outside New Zealand (lengths are about 1.5 times too long in Chile or California) and raises no error. Functions that take more than one source raise a `ValueError` if the sources do not have the same CRS.
+> Every source has a projected coordinate reference system, `crs`, which is EPSG:2193 (NZTM) unless you give another. Its `bounds` are in that CRS in **(easting, northing, depth)** order, with depth in metres. Lengths, widths, areas, dips and distances are measured in the CRS, so NZTM gives wrong values outside New Zealand (lengths are about 1.5 times too long in Chile or California) and raises no error. Functions that take more than one source raise a `ValueError` if the sources do not have the same CRS. The conversions the sources use (`wgs_depth_to_projected`, `projected_to_wgs_depth`, `grid_to_true_bearing`, `true_to_grid_bearing` and `grid_convergence`) are in `source_modelling.crs`, whose module docstring states the axis order, units and sign conventions.
 
 > [!NOTE]  
 > This method includes consistency checks to make sure that, for example, `dtop` and `dbottom` are consistent with `dip`.  If you get errors that say the parameters of your fault plane are inconsistent, it is likely because you (or the paper you found them from) have rounded some values to the nearest degree, metre, kilometre, etc. Try removing one or more of your constraints.

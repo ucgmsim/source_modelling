@@ -15,6 +15,7 @@ from hypothesis.extra import numpy as nst
 
 from qcore import coordinates, geo
 from source_modelling import sources
+from source_modelling.crs import projected_to_wgs_depth, wgs_depth_to_projected
 from source_modelling.sources import Fault, Plane, Point, multi_fault_rx_ry_distance
 
 DATA_PATH = Path("tests") / "data"
@@ -30,7 +31,7 @@ def coordinate(lat: float, lon: float, depth: float | None = None) -> np.ndarray
 
 def valid_coordinates(point_coordinates: np.ndarray) -> bool:
     """Check if the given coordinates are valid."""
-    return bool(np.all(np.isfinite(sources._wgs_depth_to_projected(point_coordinates))))
+    return bool(np.all(np.isfinite(wgs_depth_to_projected(point_coordinates))))
 
 
 @given(
@@ -78,7 +79,7 @@ def test_point_construction(
 def test_top_bottom_point():
     point_coordinates = np.array([-43.0, 172.0, 1000.0])
     point = Point(
-        sources._wgs_depth_to_projected(point_coordinates),
+        wgs_depth_to_projected(point_coordinates),
         1000.0,
         1000.0,
         0,
@@ -261,9 +262,7 @@ def test_point_rjb(
         dip_dir=dip_dir,
     )
     buffer = shapely.buffer(point.geometry, distance * 1000)
-    for other_point in sources._projected_to_wgs_depth(
-        np.array(buffer.exterior.coords)
-    ):
+    for other_point in projected_to_wgs_depth(np.array(buffer.exterior.coords)):
         assert np.isclose(
             point.rjb_distance(other_point),
             distance * 1000,
@@ -402,7 +401,7 @@ def trace(
     end_trace_projected = start_trace_projected + strike_vec * length
 
     trace_projected = np.stack((start_trace_projected, end_trace_projected), axis=0)
-    return sources._projected_to_wgs_depth(trace_projected)
+    return projected_to_wgs_depth(trace_projected)
 
 
 @st.composite
@@ -415,7 +414,7 @@ def valid_trace_definition(draw: st.DrawFn):
         )
     )
     assume(valid_coordinates(trace_point_1))
-    trace_point_1_projected = sources._wgs_depth_to_projected(trace_point_1)
+    trace_point_1_projected = wgs_depth_to_projected(trace_point_1)
 
     strike_grid = draw(st.floats(0, 359))
     strike_vec = np.array(
@@ -539,7 +538,7 @@ def test_invalid_dip_dir_90_dip():
     """Test that constructing a Plane with an invalid dip direction raises a ValueError."""
     start_trace_point = np.asarray([-43.5321, 172.6362])
     end_trace_point = geo.ll_shift(start_trace_point[0], start_trace_point[1], 5, 0)
-    trace_points_projected = sources._wgs_depth_to_projected(
+    trace_points_projected = wgs_depth_to_projected(
         np.stack((start_trace_point, end_trace_point), axis=0)
     )
 
@@ -579,8 +578,7 @@ def test_fault_with_short_segments():
         ]
     ).cumsum(axis=0)
     trace_points_projected = (
-        sources._wgs_depth_to_projected(np.array([-43.0, 172.0]))
-        + trace_points_offset[:, ::-1]
+        wgs_depth_to_projected(np.array([-43.0, 172.0])) + trace_points_offset[:, ::-1]
     )
     planes = [
         Plane.from_projected_trace(
@@ -744,12 +742,12 @@ fault_plane = st.builds(
 @settings(deadline=None)
 def test_plane_rrup(plane: Plane, points: list[np.ndarray]):
     assume(plane.dip_dir >= plane.strike + 5)
-    points_projected = sources._wgs_depth_to_projected(np.array(points))
+    points_projected = wgs_depth_to_projected(np.array(points))
 
     def fault_coordinate_distance(
         fault_coordinates: np.ndarray, point_projected: np.ndarray
     ) -> np.ndarray:
-        fault_point = sources._wgs_depth_to_projected(
+        fault_point = wgs_depth_to_projected(
             plane.fault_coordinates_to_wgs_depth_coordinates(fault_coordinates)
         )
         return point_projected - fault_point
@@ -770,7 +768,7 @@ def test_plane_rrup(plane: Plane, points: list[np.ndarray]):
         ]
     )
     np.testing.assert_allclose(
-        plane.rrup_distance(sources._projected_to_wgs_depth(points_projected)),
+        plane.rrup_distance(projected_to_wgs_depth(points_projected)),
         optimized_res,
         rtol=1e-5,
         atol=1e-3,
@@ -806,7 +804,7 @@ def test_plane_rjb(plane: Plane, distance: float):
     assume(plane.dip_dir_grid >= plane.strike_grid + 1)
     assume(plane.dip != 90)
     buffer = shapely.buffer(plane.geometry, distance * 1000)
-    points = sources._projected_to_wgs_depth(np.array(buffer.exterior.coords))
+    points = projected_to_wgs_depth(np.array(buffer.exterior.coords))
     np.testing.assert_allclose(
         plane.rjb_distance(points),
         distance * 1000,
@@ -824,7 +822,7 @@ def test_plane_rjb_single_point():
         dip=45,
     )
     distance = 10_000
-    point = sources._projected_to_wgs_depth(
+    point = projected_to_wgs_depth(
         np.array(shapely.buffer(plane.geometry, distance).exterior.coords[0])
     )
     rjb = plane.rjb_distance(point)
@@ -902,7 +900,7 @@ def connected_fault(
     # frame; plane bounds are (easting, northing, depth).
     strike_direction = strike_direction[[1, 0, 2]]
     dip_direction = dip_direction[[1, 0, 2]]
-    start = np.append(sources._wgs_depth_to_projected(start_coordinates), 0)
+    start = np.append(wgs_depth_to_projected(start_coordinates), 0)
     cumulative_lengths = np.cumsum(np.array(lengths) * 1000)
     leading_edges = np.vstack(
         (start, start + np.outer(cumulative_lengths, strike_direction))
@@ -958,7 +956,7 @@ def test_fault_reordering(fault: Fault):
 def test_fault_rjb(fault: Fault, distance: float):
     # if dip dir is too close to strike it will create a degenerate geometry that rjb distance isn't designed for anyway.
     buffer = shapely.buffer(fault.geometry, distance * 1000)
-    points = sources._projected_to_wgs_depth(np.array(buffer.exterior.coords))
+    points = projected_to_wgs_depth(np.array(buffer.exterior.coords))
     np.testing.assert_allclose(
         fault.rjb_distance(points),
         distance * 1000,
@@ -1100,10 +1098,8 @@ def test_fault_closest_point_comparison(fault: Fault, other_fault: Fault):
                     dip_dir_grid=30,
                 ),
                 Plane.from_centroid_strike_dip(
-                    sources._projected_to_wgs_depth(
-                        sources._wgs_depth_to_projected(
-                            np.array([-41.2865, 174.7762, 50])
-                        )
+                    projected_to_wgs_depth(
+                        wgs_depth_to_projected(np.array([-41.2865, 174.7762, 50]))
                         + np.array([0, 4000, 0], dtype=float)
                         + np.array([26.04670979, -15.3426846, 0.0])
                     ),
@@ -1198,7 +1194,7 @@ def test_fault_construction_failures(planes: list[Plane], expected_message: str)
 
 def test_fault_cyclic_planes_raises_value_error():
     """Planes whose strike edges form a cycle raise a ValueError (issue #151)."""
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6]))
     trace = np.array([origin, origin + [0.0, 10000.0]])
     # Same trace, dipping in opposite directions: each plane's right edge
     # meets the other's left edge, so the connectivity graph is a 2-cycle.
@@ -1314,7 +1310,7 @@ def fault(
     width = draw(st.floats(0.1, max_width)) * 1000
     dip = draw(st.floats(1, max_dip))
     strike = draw(st.floats(0, 360))
-    start_coordinates = sources._wgs_depth_to_projected(
+    start_coordinates = wgs_depth_to_projected(
         draw(
             st.builds(
                 coordinate,
@@ -1429,7 +1425,7 @@ def test_sources_as_geojson(faults: list[Fault]):
     )
 )
 def test_fault_from_trace(fault: Fault):
-    trace = sources._projected_to_wgs_depth(fault.trace[:, :2])
+    trace = projected_to_wgs_depth(fault.trace[:, :2])
 
     # Remove duplicated points
     if len(fault.planes) > 1:
@@ -1580,7 +1576,7 @@ def test_multi_fault_rx_ry():
 
 def _vertical_plane() -> Plane:
     """Build a strictly vertical plane (dip == 90) from projected corners."""
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6, 0.0]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6, 0.0]))
     along_strike = np.array([10000.0, 10000.0, 0.0])
     down_dip = np.array([0.0, 0.0, 10000.0])
     return Plane(
@@ -1654,8 +1650,8 @@ def test_point_coordinates_out_of_bounds():
     """Points far from the source point have no fault-local coordinates."""
     point = _example_point()
     # 400 m away is within the 500 m half-length, 5 km away is not.
-    near = sources._projected_to_wgs_depth(point.bounds + np.array([400.0, 0.0, 0.0]))
-    far = sources._projected_to_wgs_depth(point.bounds + np.array([5000.0, 0.0, 0.0]))
+    near = projected_to_wgs_depth(point.bounds + np.array([400.0, 0.0, 0.0]))
+    far = projected_to_wgs_depth(point.bounds + np.array([5000.0, 0.0, 0.0]))
     assert np.allclose(point.wgs_depth_coordinates_to_fault_coordinates(near), 0.5)
     with pytest.raises(ValueError, match="out of bounds for point source"):
         point.wgs_depth_coordinates_to_fault_coordinates(far)
@@ -1751,8 +1747,8 @@ def test_from_centroid_strike_dip_wgs_dip_dir():
 
 def test_fault_from_corners_and_depths():
     """Fault.from_corners rebuilds the fault (in strike order) from plane corners."""
-    trace = sources._projected_to_wgs_depth(
-        sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    trace = projected_to_wgs_depth(
+        wgs_depth_to_projected(np.array([-43.5, 172.6]))
         + np.array([[0.0, 0.0], [0.0, 5000.0], [0.0, 12000.0]])
     )
     fault = Fault.from_trace_points(trace, 1, 11, 60, dip_dir_grid=90)
@@ -1769,7 +1765,7 @@ def test_fault_from_corners_and_depths():
 def test_fault_rjb_single_point():
     fault = connected_fault([5, 10], 5, 30, np.array([-43.5, 172.6]))
     distance = 10_000
-    point = sources._projected_to_wgs_depth(
+    point = projected_to_wgs_depth(
         np.array(shapely.buffer(fault.geometry, distance).exterior.coords[0])
     )
     rjb = fault.rjb_distance(point)
@@ -1783,7 +1779,7 @@ def _straight_fault(
     lengths_m: list[float], dip_dir_grid: list[float] | None = None
 ) -> Fault:
     """Build a north-striking, 45 degree dipping fault with segments of the given lengths."""
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6]))
     offsets = np.concatenate(([0.0], np.cumsum(lengths_m)))
     trace = origin + np.column_stack((np.zeros_like(offsets), offsets))
     dip_dir_grid = dip_dir_grid or [90.0] * len(lengths_m)
@@ -1861,7 +1857,7 @@ def test_closest_point_between_sources_escapes_local_minimum():
     to A's first vertex, (0, 0) km: sqrt(7**2 + 5**2) = 8.60 km. Started
     from the midpoints, the optimiser stopped at 41.9 km.
     """
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.0]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.0]))
 
     def vertical_fault(trace: list[tuple[float, float]]) -> Fault:
         depth = np.array([0.0, 0.0, 10e3])
@@ -1877,10 +1873,10 @@ def test_closest_point_between_sources_escapes_local_minimum():
     fault_b = vertical_fault([(-10e3, -10e3), (-7e3, -5e3)])
     point_a, point_b = sources.closest_point_between_sources(fault_a, fault_b)
     distance = np.linalg.norm(
-        sources._wgs_depth_to_projected(
+        wgs_depth_to_projected(
             fault_a.fault_coordinates_to_wgs_depth_coordinates(point_a)
         )
-        - sources._wgs_depth_to_projected(
+        - wgs_depth_to_projected(
             fault_b.fault_coordinates_to_wgs_depth_coordinates(point_b)
         )
     )
@@ -1910,10 +1906,10 @@ def test_closest_point_between_sources_does_not_stall_on_an_edge_seed():
     fault_a, fault_b = load("Cape Foulwind 1"), load("Hohonu: South")
     point_a, point_b = sources.closest_point_between_sources(fault_a, fault_b)
     distance = np.linalg.norm(
-        sources._wgs_depth_to_projected(
+        wgs_depth_to_projected(
             fault_a.fault_coordinates_to_wgs_depth_coordinates(point_a)
         )
-        - sources._wgs_depth_to_projected(
+        - wgs_depth_to_projected(
             fault_b.fault_coordinates_to_wgs_depth_coordinates(point_b)
         )
     )
@@ -1966,7 +1962,7 @@ def test_plane_geometry_in_non_nz_crs(centroid: np.ndarray, epsg: int):
 def test_projected_trace_in_non_nz_crs(centroid: np.ndarray, epsg: int):
     """A grid-north trace dipping grid-east gives the expected grid bearings."""
     crs = pyproj.CRS.from_epsg(epsg)
-    origin = sources._wgs_depth_to_projected(centroid[:2], crs)
+    origin = wgs_depth_to_projected(centroid[:2], crs)
     trace = np.array([origin, origin + np.array([0.0, 12000.0])])
     plane = Plane.from_projected_trace(trace, 2, 12, 45, dip_dir_grid=90, crs=crs)
 
@@ -1981,7 +1977,7 @@ def test_projected_trace_in_non_nz_crs(centroid: np.ndarray, epsg: int):
     assert plane.corners[0, :2] == pytest.approx(centroid[:2])
 
     fault = Fault.from_trace_points(
-        sources._projected_to_wgs_depth(trace, crs), 2, 12, 45, dip_dir_grid=90, crs=crs
+        projected_to_wgs_depth(trace, crs), 2, 12, 45, dip_dir_grid=90, crs=crs
     )
     assert fault.crs == crs
     assert fault.bounds == pytest.approx(plane.bounds)
@@ -1996,7 +1992,7 @@ def test_point_in_non_nz_crs(centroid: np.ndarray, epsg: int):
     assert point.crs == crs
     assert point.coordinates == pytest.approx(centroid)
     assert json.loads(point.geojson)["coordinates"] == pytest.approx(centroid[1::-1])
-    offset = sources._projected_to_wgs_depth(point.bounds + [3000.0, 4000.0, 0.0], crs)
+    offset = projected_to_wgs_depth(point.bounds + [3000.0, 4000.0, 0.0], crs)
     assert point.rrup_distance(offset) == pytest.approx(5000)
     assert point.rjb_distance(offset) == pytest.approx(5000)
 
@@ -2069,21 +2065,15 @@ def test_source_rejects_geographic_crs(epsg: int):
         Plane.from_corners(_vertical_plane().corners, crs=crs)
 
 
-def test_transformers_are_cached_per_crs():
-    first = sources._transformers(pyproj.CRS.from_epsg(32719))
-    assert sources._transformers(pyproj.CRS.from_epsg(32719)) is first
-    assert sources._transformers(sources.DEFAULT_CRS) is not first
-
-
 def _utm_plane(offset_m: float = 0.0) -> Plane:
     crs = pyproj.CRS.from_epsg(32759)  # UTM zone 59S, covers Canterbury
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]), crs)
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6]), crs)
     trace = np.array([origin, origin + [0.0, 10000.0]]) + [offset_m, 0.0]
     return Plane.from_projected_trace(trace, 0, 10, 60, dip_dir_grid=90, crs=crs)
 
 
 def _nztm_plane() -> Plane:
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6]))
     trace = np.array([origin, origin + [0.0, 10000.0]]) + [20000.0, 0.0]
     return Plane.from_projected_trace(trace, 0, 10, 60, dip_dir_grid=90)
 
@@ -2109,10 +2099,10 @@ def test_same_crs_sources_are_accepted():
     a, b = _utm_plane(), _utm_plane(20000.0)
     point_a, point_b = sources.closest_point_between_sources(a, b)
     distance = np.linalg.norm(
-        sources._wgs_depth_to_projected(
+        wgs_depth_to_projected(
             a.fault_coordinates_to_wgs_depth_coordinates(point_a), a.crs
         )
-        - sources._wgs_depth_to_projected(
+        - wgs_depth_to_projected(
             b.fault_coordinates_to_wgs_depth_coordinates(point_b), b.crs
         )
     )
@@ -2133,7 +2123,7 @@ def test_deprecated_plane_bearing_aliases():
 
 
 def test_deprecated_from_nztm_trace_keeps_northing_easting_order():
-    origin = sources._wgs_depth_to_projected(np.array([-43.5, 172.6]))
+    origin = wgs_depth_to_projected(np.array([-43.5, 172.6]))
     trace = np.array([origin, origin + [3000.0, 10000.0]])
     expected = Plane.from_projected_trace(trace, 1, 11, 50, dip_dir_grid=100)
     with pytest.warns(DeprecationWarning, match="from_projected_trace"):

@@ -5,7 +5,8 @@ import pandas as pd
 import pytest
 import shapely
 
-from source_modelling import gsf, sources
+from source_modelling import gsf
+from source_modelling.crs import projected_to_wgs_depth, wgs_depth_to_projected
 from source_modelling.sources import Fault, Plane, Point
 
 
@@ -49,7 +50,7 @@ def test_plane_gsf():  # Use tmp_path fixture
         assert shapely.contains(
             plane.geometry,
             shapely.Point(
-                sources._wgs_depth_to_projected(point[["lat", "lon", "dep"]].to_numpy())
+                wgs_depth_to_projected(point[["lat", "lon", "dep"]].to_numpy())
             ),
         )
 
@@ -304,9 +305,7 @@ def test_fault_to_gsf(fault: Fault):
             assert shapely.contains(
                 fault.geometry,
                 shapely.Point(
-                    sources._wgs_depth_to_projected(
-                        point[["lat", "lon", "dep"]].to_numpy()
-                    )
+                    wgs_depth_to_projected(point[["lat", "lon", "dep"]].to_numpy())
                 ),
             )
 
@@ -449,7 +448,7 @@ def test_fault_gsf_exact_patch_centres():
         [np.vstack([centres_a[j], centres_b[j]]) for j in range(5)]
     )
     expected_seg_no = np.tile([0] * 4 + [1] * 2, 5)
-    expected_wgs = sources._projected_to_wgs_depth(expected_projected)
+    expected_wgs = projected_to_wgs_depth(expected_projected)
 
     assert len(gsf_df) == 30
     np.testing.assert_allclose(gsf_df["lat"].to_numpy(), expected_wgs[:, 0], atol=1e-6)
