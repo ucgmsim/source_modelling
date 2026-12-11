@@ -13,7 +13,7 @@ from hypothesis import assume, given, seed, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as nst
 
-from qcore import coordinates, geo
+from qcore import coordinates, geo, grid
 from source_modelling import sources
 from source_modelling.crs import projected_to_wgs_depth, wgs_depth_to_projected
 from source_modelling.sources import Fault, Plane, Point, multi_fault_rx_ry_distance
@@ -2203,8 +2203,6 @@ def test_bounds_are_easting_northing_depth():
 
 def test_patch_centres_match_qcore_patchgrid_in_default_crs():
     """In EPSG:2193 the patch grid is the one qcore.grid built in NZTM."""
-    from qcore import grid
-
     plane = Plane.from_centroid_strike_dip(
         np.array([-43.5, 172.6, 10.0]), 40, 12, 6, strike=37, dip_dir=127
     )
