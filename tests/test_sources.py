@@ -357,6 +357,22 @@ def test_matrix_rank_not_three():
         Plane(bounds)
 
 
+def test_plane_through_crs_origin():
+    """A plane that passes through the origin of its CRS is a valid plane."""
+    # A transverse Mercator projection centred on Santiago, so the centroid
+    # of the plane is at (0, 0) and the vertical plane contains the origin.
+    crs = pyproj.CRS.from_proj4(
+        "+proj=tmerc +lat_0=-33.45 +lon_0=-70.66 +k=1 +x_0=0 +y_0=0 +datum=WGS84"
+    )
+    plane = Plane.from_centroid_strike_dip(
+        np.array([-33.45, -70.66, 5.0]), dip=90, length=20, width=10, strike=30, crs=crs
+    )
+    assert plane.length == pytest.approx(20)
+    assert plane.width == pytest.approx(10)
+    assert plane.dip == pytest.approx(90)
+    assert plane.strike == pytest.approx(30, abs=0.1)
+
+
 # Test 4: Top points do not equal 2
 def test_top_points_not_two():
     """Test that constructing a Plane with top points not equal to 2 raises a ValueError."""

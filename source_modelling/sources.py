@@ -680,8 +680,12 @@ class Plane:
         top_mask = np.isclose(self.bounds[:, 2], self.bounds[:, 2].min())
         top = self.bounds[top_mask]
         bottom = self.bounds[~top_mask]
+        # The rank is taken of the corners relative to the first corner. The
+        # rank of the corners themselves drops when the plane passes through
+        # the origin of the CRS, which is a valid plane (a vertical fault
+        # through the centre of a local projection, for example).
         if (
-            np.linalg.matrix_rank(self.bounds) != 3
+            np.linalg.matrix_rank(self.bounds - self.bounds[0]) < 2
             or len(top) != 2
             or len(self.bounds) != 4
             or not np.isclose(bottom[0, 2], bottom[1, 2])
