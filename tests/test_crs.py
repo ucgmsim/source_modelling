@@ -103,6 +103,20 @@ def test_grid_convergence_sign():
     assert crs.grid_convergence([34.0, -116.0], UTM_11N) > 0
 
 
+@pytest.mark.parametrize("projected_crs", [crs.DEFAULT_CRS, UTM_11N])
+def test_grid_convergence_outside_crs_raises(projected_crs: pyproj.CRS):
+    # On the equator more than 90 degrees from the central meridian a
+    # transverse Mercator CRS still projects the point, but pyproj returns
+    # an infinite convergence there.
+    point = [0.0, -7.2]
+    with pytest.raises(ValueError, match="no grid convergence"):
+        crs.grid_convergence(point, projected_crs)
+    with pytest.raises(ValueError, match="no grid convergence"):
+        crs.true_to_grid_bearing(point, 290.0, projected_crs)
+    with pytest.raises(ValueError, match="no grid convergence"):
+        crs.grid_to_true_bearing(point, 290.0, projected_crs)
+
+
 @pytest.mark.parametrize(
     "lat_lon, projected_crs",
     [

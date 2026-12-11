@@ -415,6 +415,18 @@ def test_segment_as_plane_non_nz_crs(fsp_name: str, epsg: int):
         assert (azimuth - segment.strike + 180) % 360 - 180 == pytest.approx(0, abs=0.1)
 
 
+def test_segment_as_plane_outside_crs_raises():
+    """A top centre the CRS cannot project is an error, not a nonsense plane."""
+    # The segments of this file give their top centres in local kilometres
+    # (LAT = 0.0, LON = -7.2), a point no CRS for the event (California)
+    # or for New Zealand has a grid convergence at.
+    fsp_file = fsp.FSPFile.read_from_file(FSP_PATH / "s1971SANFERheat.fsp")
+    for segment in fsp_file.segments:
+        for crs in (DEFAULT_CRS, pyproj.CRS.from_epsg(32611)):
+            with pytest.raises(ValueError, match="no grid convergence"):
+                segment.as_plane(crs=crs)
+
+
 def test_bad_header_error_message():
     """Check that an unparseable header raises a descriptive error."""
     with pytest.raises(fsp.FSPParseError, match=r"^Failed to parse FSP file header$"):
