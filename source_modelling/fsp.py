@@ -129,7 +129,9 @@ class Segment:
         Raises
         ------
         ValueError
-            If the segment is missing a required attribute.
+            If the segment is missing a required attribute, if ``crs`` is
+            not a projected CRS, or if the top centre of the segment is
+            outside the area ``crs`` can project.
         """
         if not (
             self.strike is not None
