@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from qcore import grid
 from source_modelling import sources
 
 
@@ -27,6 +26,11 @@ def source_to_gsf_dataframe(
     This function discretises the source into a grid of points and returns a DataFrame
     containing the necessary information for a GSF file.  It handles Point, Plane, and
     Fault source types.
+
+    The grid is laid out in the projected CRS of the source (``source.crs``),
+    so ``sub_dx`` and ``sub_dy`` are lengths in that CRS. The patch centres
+    are written in WGS84 (lat, lon), and ``loc_stk`` is the true strike of
+    each plane (``Plane.strike``).
 
     Parameters
     ----------
@@ -67,15 +71,7 @@ def source_to_gsf_dataframe(
     nxs = [max(1, round(plane.length / resolution)) for plane in segments]
     nys = [max(1, round(plane.width / resolution)) for plane in segments]
     meshgrids = [
-        grid.coordinate_patchgrid(
-            plane.corners[0],
-            plane.corners[1],
-            plane.corners[-1],
-            resolution,
-            nx=nx,
-            ny=ny,
-        )
-        for plane, nx, ny in zip(segments, nxs, nys)
+        plane.patch_centres(nx, ny) for plane, nx, ny in zip(segments, nxs, nys)
     ]
 
     strike_rows: list[pd.DataFrame] = []

@@ -3,6 +3,7 @@ from unittest.mock import create_autospec, patch
 
 import numpy as np
 import pandas as pd
+import pyproj
 import pytest
 import scipy as sp
 from hypothesis import given
@@ -10,6 +11,7 @@ from hypothesis import strategies as st
 from hypothesis.extra import numpy as nst
 
 from source_modelling import moment
+from source_modelling.crs import DEFAULT_CRS, wgs_depth_to_projected
 from source_modelling.magnitude_scaling import Mw
 from source_modelling.sources import Fault, Plane
 
@@ -616,3 +618,31 @@ def test_point_source_slip_exact(
     vm = pd.DataFrame({"depth_km": [0.0], "Vs": [vs], "rho": [rho]})
     slip = moment.point_source_slip(moment_nm, area_km2, vm, 5.0)
     assert slip == pytest.approx(expected_cm, rel=1e-12)
+
+
+def _projected_plane(crs: pyproj.CRS, lat_lon: list[float], offset_m: float) -> Plane:
+    """A 10 km plane striking grid north, dipping 60 east, offset east by offset_m."""
+    origin = wgs_depth_to_projected(np.array(lat_lon), crs) + [offset_m, 0.0]
+    trace = np.array([origin, origin + [0.0, 10000.0]])
+    return Plane.from_projected_trace(trace, 0, 10, 60, dip_dir_grid=90, crs=crs)
+
+
+@pytest.mark.parametrize("offset_km, connected", [(1.0, True), (8.0, False)])
+def test_find_connected_faults_in_non_nz_crs(offset_km: float, connected: bool):
+    """The separation distance (km) is measured in the faults' own CRS."""
+    crs = pyproj.CRS.from_epsg(32719)  # UTM zone 19S, Santiago, Chile
+    faults: dict[str, Fault | Plane] = {
+        "A": _projected_plane(crs, [-33.45, -70.66], 0.0),
+        "B": _projected_plane(crs, [-33.45, -70.66], offset_km * 1000),
+    }
+    ds = moment.find_connected_faults(faults)
+    assert ds.connected("A", "B") == connected
+
+
+def test_find_connected_faults_rejects_mixed_crs():
+    faults: dict[str, Fault | Plane] = {
+        "utm": _projected_plane(pyproj.CRS.from_epsg(32759), [-43.5, 172.6], 0.0),
+        "nztm": _projected_plane(DEFAULT_CRS, [-43.5, 172.6], 1000.0),
+    }
+    with pytest.raises(ValueError, match="same CRS"):
+        moment.find_connected_faults(faults)

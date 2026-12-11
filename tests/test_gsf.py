@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyproj
 import pytest
 import shapely
 
@@ -605,3 +606,49 @@ def test_fault_gsf_sub_resolution_segment():
         short_plane.width / n_dip
     )
     assert len(gsf_df[gsf_df["seg_no"] == 1 - short_index]) == 10 * n_dip
+
+
+@pytest.mark.parametrize(
+    "centroid, epsg",
+    [
+        # Santiago, Chile in UTM zone 19S and Los Angeles, USA in UTM zone
+        # 11N. NZTM would scale lengths there by ~1.5.
+        pytest.param(np.array([-33.45, -70.66, 10.0]), 32719, id="chile-utm19s"),
+        pytest.param(np.array([34.05, -118.25, 10.0]), 32611, id="california-utm11n"),
+    ],
+)
+def test_plane_gsf_in_non_nz_crs(centroid: np.ndarray, epsg: int):
+    """GSF patches of a non-NZTM plane are gridded in the plane's own CRS."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    plane = Plane.from_centroid_strike_dip(
+        centroid, dip=30, length=8, width=5, strike=20, dip_dir=110, crs=crs
+    )
+    gsf_df = gsf.source_to_gsf_dataframe(plane, 1.0)
+    assert len(gsf_df) == 8 * 5
+
+    # Converted back to the plane's CRS, the patch centres are exactly the
+    # patch grid laid out on the plane's bounds.
+    expected_projected = _expected_patch_centres(plane.bounds, nx=8, ny=5).reshape(
+        (-1, 3)
+    )
+    expected_wgs = projected_to_wgs_depth(expected_projected, crs)
+    np.testing.assert_allclose(gsf_df["lat"].to_numpy(), expected_wgs[:, 0], atol=1e-9)
+    np.testing.assert_allclose(gsf_df["lon"].to_numpy(), expected_wgs[:, 1], atol=1e-9)
+    patches = np.column_stack((gsf_df["lat"], gsf_df["lon"], gsf_df["dep"] * 1000))
+    np.testing.assert_allclose(
+        wgs_depth_to_projected(patches, crs), expected_projected, atol=1e-3
+    )
+
+    # Neighbouring patches are sub_dx = 1 km apart along strike on the WGS84
+    # ellipsoid. UTM scale error is below 0.1% near the zone centre.
+    geod = pyproj.Geod(ellps="WGS84")
+    grid = patches.reshape((5, 8, 3))
+    azimuth, _, spacing = geod.inv(
+        grid[:, :-1, 1], grid[:, :-1, 0], grid[:, 1:, 1], grid[:, 1:, 0]
+    )
+    np.testing.assert_allclose(spacing, 1000, rtol=1e-3)
+    np.testing.assert_allclose(gsf_df["sub_dx"], 1.0)
+    np.testing.assert_allclose(gsf_df["sub_dy"], 1.0)
+    # The strike written to the file is the true strike of the plane.
+    np.testing.assert_allclose(gsf_df["loc_stk"], plane.strike)
+    assert np.abs((azimuth - plane.strike + 180) % 360 - 180).max() < 0.1

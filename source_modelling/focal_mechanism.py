@@ -52,12 +52,14 @@ import scipy as sp
 import shapely
 
 import source_modelling
-from qcore import coordinates, geo
+from qcore import geo
 from source_modelling.community_fault_model import (
+    CFM_CRS,
     CommunityFault,
     NodalPlane,
     get_community_fault_model,
 )
+from source_modelling.crs import projected_to_wgs_depth, wgs_depth_to_projected
 
 DEFAULT_CENTROID_DEPTH_KM = 10.0
 """Depth assumed when a centroid is given without a depth."""
@@ -399,9 +401,9 @@ class FaultSegmentIndex:
         same_fault = fault_index[:-1] == fault_index[1:]
         segment_fault = fault_index[:-1][same_fault]
         self.start = coords[:-1][same_fault]
-        """Segment start points in NZTM (northing, easting)."""
+        """Segment start points in NZTM (easting, northing)."""
         self.end = coords[1:][same_fault]
-        """Segment end points in NZTM (northing, easting)."""
+        """Segment end points in NZTM (easting, northing)."""
         self.dip = np.array([f.dip_range.pref for f in faults], dtype=float)[
             segment_fault
         ]
@@ -415,8 +417,8 @@ class FaultSegmentIndex:
         ]
         """Whether the parent fault has a recorded dip direction."""
 
-        start_wgs = coordinates.nztm_to_wgs_depth(self.start)
-        end_wgs = coordinates.nztm_to_wgs_depth(self.end)
+        start_wgs = projected_to_wgs_depth(self.start, CFM_CRS)
+        end_wgs = projected_to_wgs_depth(self.end, CFM_CRS)
         forward_azimuth, _, _ = pyproj.Geod(ellps="WGS84").inv(
             start_wgs[:, 1], start_wgs[:, 0], end_wgs[:, 1], end_wgs[:, 0]
         )
@@ -424,7 +426,7 @@ class FaultSegmentIndex:
         """Strike of each segment (degrees)."""
 
     def _distances(self, point: npt.NDArray) -> npt.NDArray[np.float64]:
-        """Distance in km from an NZTM point to every segment."""
+        """Distance in km from an NZTM (easting, northing) point to every segment."""
         direction = self.end - self.start
         offset = point[:2] - self.start
         length_sq = np.maximum(np.einsum("ij,ij->i", direction, direction), 1e-9)
@@ -454,7 +456,9 @@ class FaultSegmentIndex:
             Misfits in `NODAL_PLANE_FEATURE_NAMES` order. Smaller values mean
             a better match.
         """
-        distances = self._distances(coordinates.wgs_depth_to_nztm(np.array([lat, lon])))
+        distances = self._distances(
+            wgs_depth_to_projected(np.array([lat, lon]), CFM_CRS)
+        )
         nearest = np.argsort(distances)[:FAULT_NEIGHBOURS]
         weights = 1.0 / (distances[nearest] + 2.0)
         weights /= weights.sum()
@@ -474,7 +478,7 @@ class FaultSegmentIndex:
             (plane.strike - 90.0) % 360.0,
         )
         surface_distances = self._distances(
-            coordinates.wgs_depth_to_nztm(np.array([surface_lat, surface_lon]))
+            wgs_depth_to_projected(np.array([surface_lat, surface_lon]), CFM_CRS)
         )
 
         def projected_distance(strike_misfit: npt.NDArray[np.float64]) -> float:

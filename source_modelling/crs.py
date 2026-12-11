@@ -339,10 +339,23 @@ def grid_convergence(lat_lon: npt.ArrayLike, crs: pyproj.CRS = DEFAULT_CRS) -> f
     float
         The true bearing of grid north at ``lat_lon`` (degrees): the angle
         to add to a grid bearing to obtain the true bearing.
+
+    Raises
+    ------
+    ValueError
+        If the CRS has no convergence at the point, because the point is
+        outside the area the CRS can project.
     """
     lat_lon = np.asarray(lat_lon, dtype=np.float64)
     factors = _proj(crs).get_factors(float(lat_lon[1]), float(lat_lon[0]))
-    return float(factors.meridian_convergence)
+    convergence = float(factors.meridian_convergence)
+    if not np.isfinite(convergence):
+        raise ValueError(
+            f"{crs.name!r} has no grid convergence at latitude {lat_lon[0]},"
+            f" longitude {lat_lon[1]}: the point is outside the area the CRS"
+            " can project. Use a CRS that covers the point."
+        )
+    return convergence
 
 
 def grid_to_true_bearing(
@@ -363,6 +376,12 @@ def grid_to_true_bearing(
     -------
     float
         Bearing clockwise from true north (degrees), in [0, 360).
+
+    Raises
+    ------
+    ValueError
+        If the CRS has no convergence at the point (see
+        :func:`grid_convergence`).
     """
     return float((grid_bearing + grid_convergence(lat_lon, crs)) % 360)
 
@@ -385,5 +404,11 @@ def true_to_grid_bearing(
     -------
     float
         Bearing clockwise from grid north (degrees), in [0, 360).
+
+    Raises
+    ------
+    ValueError
+        If the CRS has no convergence at the point (see
+        :func:`grid_convergence`).
     """
     return float((true_bearing - grid_convergence(lat_lon, crs)) % 360)

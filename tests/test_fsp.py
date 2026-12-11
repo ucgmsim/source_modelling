@@ -2,9 +2,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyproj
 import pytest
 
 from source_modelling import fsp
+from source_modelling.crs import DEFAULT_CRS
 
 FSP_PATH = Path(__file__).parent / "fsps"
 
@@ -360,6 +362,69 @@ def test_segment_as_plane_geometry():
         assert plane.wgs_depth_coordinates_to_fault_coordinates(
             np.array([*segment.top_centre, segment.dtop * 1000])
         ) == pytest.approx(np.array([0.5, 0.0]), abs=1e-3)
+
+
+def test_segment_as_plane_default_crs():
+    """Without a crs argument, segment planes are in EPSG:2193 as before."""
+    fsp_file = fsp.FSPFile.read_from_file(DARFIELD_FSP)
+    for segment in fsp_file.segments:
+        assert segment.as_plane().crs == DEFAULT_CRS
+
+
+def test_segment_as_plane_rejects_geographic_crs():
+    (segment, *_) = fsp.FSPFile.read_from_file(DARFIELD_FSP).segments
+    with pytest.raises(ValueError, match="projected CRS"):
+        segment.as_plane(crs=pyproj.CRS.from_epsg(4326))
+
+
+@pytest.mark.parametrize(
+    "fsp_name, epsg",
+    [
+        # 1994 Northridge, California (three segments up to 30 km long).
+        pytest.param("s1994NORTHRshen.fsp", 32611, id="northridge-utm11n"),
+        # 1985 Valparaiso, Chile (two 255 km segments).
+        pytest.param("s1985CENTRAmend.fsp", 32718, id="valparaiso-utm18s"),
+    ],
+)
+def test_segment_as_plane_non_nz_crs(fsp_name: str, epsg: int):
+    """Segment planes in a local UTM CRS agree with WGS84 geodesics."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    geod = pyproj.Geod(ellps="WGS84")
+    fsp_file = fsp.FSPFile.read_from_file(FSP_PATH / fsp_name)
+    for segment in fsp_file.segments:
+        assert segment.top_centre is not None and segment.dtop is not None
+        assert segment.strike is not None and segment.length is not None
+        plane = segment.as_plane(crs=crs)
+        assert plane.crs == crs
+        assert plane.dip == pytest.approx(segment.dip)
+        # The header point is the top centre of the plane.
+        assert plane.wgs_depth_coordinates_to_fault_coordinates(
+            np.array([*segment.top_centre, segment.dtop * 1000])
+        ) == pytest.approx(np.array([0.5, 0.0]), abs=1e-3)
+
+        corners = plane.corners
+        # UTM scale error is below 0.1% within 3.5 degrees of the central
+        # meridian (NZTM would be about 50% out here).
+        _, _, length = geod.inv(
+            corners[0, 1], corners[0, 0], corners[1, 1], corners[1, 0]
+        )
+        assert length == pytest.approx(segment.length * 1000, rel=1e-3)
+        # The segment strike is the azimuth of the top edge at the top centre.
+        lat, lon = segment.top_centre
+        azimuth, _, _ = geod.inv(lon, lat, corners[1, 1], corners[1, 0])
+        assert (azimuth - segment.strike + 180) % 360 - 180 == pytest.approx(0, abs=0.1)
+
+
+def test_segment_as_plane_outside_crs_raises():
+    """A top centre the CRS cannot project is an error, not a nonsense plane."""
+    # The segments of this file give their top centres in local kilometres
+    # (LAT = 0.0, LON = -7.2), a point no CRS for the event (California)
+    # or for New Zealand has a grid convergence at.
+    fsp_file = fsp.FSPFile.read_from_file(FSP_PATH / "s1971SANFERheat.fsp")
+    for segment in fsp_file.segments:
+        for crs in (DEFAULT_CRS, pyproj.CRS.from_epsg(32611)):
+            with pytest.raises(ValueError, match="no grid convergence"):
+                segment.as_plane(crs=crs)
 
 
 def test_bad_header_error_message():

@@ -13,7 +13,7 @@ from hypothesis import assume, given, seed, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as nst
 
-from qcore import coordinates, geo
+from qcore import coordinates, geo, grid
 from source_modelling import sources
 from source_modelling.crs import projected_to_wgs_depth, wgs_depth_to_projected
 from source_modelling.sources import Fault, Plane, Point, multi_fault_rx_ry_distance
@@ -2199,3 +2199,45 @@ def test_bounds_are_easting_northing_depth():
         4326, 2193, always_xy=True
     ).transform(lon, lat)
     assert point.bounds == pytest.approx([easting, northing, depth])
+
+
+def test_patch_centres_match_qcore_patchgrid_in_default_crs():
+    """In EPSG:2193 the patch grid is the one qcore.grid built in NZTM."""
+    plane = Plane.from_centroid_strike_dip(
+        np.array([-43.5, 172.6, 10.0]), 40, 12, 6, strike=37, dip_dir=127
+    )
+    centres = plane.patch_centres(12, 6)
+    expected = grid.coordinate_patchgrid(
+        plane.corners[0], plane.corners[1], plane.corners[-1], nx=12, ny=6
+    )
+    assert centres.shape == (6, 12, 3)
+    np.testing.assert_allclose(centres, expected, atol=1e-9)
+
+
+@pytest.mark.parametrize("centroid, epsg", NON_NZ_CRS_CASES)
+def test_patch_centres_in_non_nz_crs(centroid: np.ndarray, epsg: int):
+    crs = pyproj.CRS.from_epsg(epsg)
+    plane = Plane.from_centroid_strike_dip(
+        centroid, dip=30, length=8, width=4, strike=20, dip_dir=110, crs=crs
+    )
+    centres = plane.patch_centres(4, 2)
+    assert centres.shape == (2, 4, 3)
+    # Fault coordinates ((i + 1/2) / nx, (j + 1/2) / ny).
+    for j in range(2):
+        for i in range(4):
+            np.testing.assert_allclose(
+                plane.wgs_depth_coordinates_to_fault_coordinates(centres[j, i]),
+                [(i + 0.5) / 4, (j + 0.5) / 2],
+                atol=1e-6,
+            )
+    geod = pyproj.Geod(ellps="WGS84")
+    _, _, spacing = geod.inv(
+        centres[:, :-1, 1], centres[:, :-1, 0], centres[:, 1:, 1], centres[:, 1:, 0]
+    )
+    np.testing.assert_allclose(spacing, 2000, rtol=1e-3)
+
+
+@pytest.mark.parametrize("nx, ny", [(0, 1), (1, 0), (-1, 3)])
+def test_patch_centres_rejects_empty_grid(nx: int, ny: int):
+    with pytest.raises(ValueError, match="nx and ny must be at least 1"):
+        _nztm_plane().patch_centres(nx, ny)
