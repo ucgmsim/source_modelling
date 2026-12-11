@@ -1985,6 +1985,56 @@ def test_point_in_non_nz_crs(centroid: np.ndarray, epsg: int):
     assert point.rjb_distance(offset) == pytest.approx(5000)
 
 
+@pytest.mark.parametrize(
+    "lat, lon, epsg",
+    [
+        # Points near the west and east edges of each projection, in both
+        # hemispheres. The meridian convergence there is 1.4 to 4.6 degrees
+        # and changes sign across the central meridian and the equator.
+        pytest.param(-45.0, 166.5, 2193, id="nztm-west"),
+        pytest.param(-38.0, 178.3, 2193, id="nztm-east"),
+        pytest.param(-33.45, -71.9, 32719, id="utm19s-west"),
+        pytest.param(-33.45, -66.5, 32719, id="utm19s-east"),
+        pytest.param(34.05, -119.8, 32611, id="utm11n-west"),
+        pytest.param(34.05, -114.5, 32611, id="utm11n-east"),
+    ],
+)
+def test_true_bearings_are_geodesic_azimuths(lat: float, lon: float, epsg: int):
+    """Strike and dip direction are WGS84 azimuths far from the central meridian."""
+    crs = pyproj.CRS.from_epsg(epsg)
+    centroid = np.array([lat, lon, 1.0])
+    # A 200 m plane, so the geodesic between two corners has the azimuth
+    # of the edge at the corner.
+    plane = Plane.from_centroid_strike_dip(
+        centroid, dip=45, length=0.2, width=0.2, strike_grid=37, crs=crs
+    )
+    corners = plane.corners
+    geod = pyproj.Geod(ellps="WGS84")
+    strike_azimuth, _, _ = geod.inv(
+        corners[0, 1], corners[0, 0], corners[1, 1], corners[1, 0]
+    )
+    dip_azimuth, _, _ = geod.inv(
+        corners[0, 1], corners[0, 0], corners[-1, 1], corners[-1, 0]
+    )
+    assert abs(plane.strike - plane.strike_grid) > 1
+    assert plane.strike == pytest.approx(strike_azimuth % 360, abs=1e-3)
+    assert plane.dip_dir == pytest.approx(dip_azimuth % 360, abs=1e-3)
+
+    from_true_bearings = Plane.from_centroid_strike_dip(
+        centroid,
+        dip=45,
+        length=0.2,
+        width=0.2,
+        strike=plane.strike,
+        dip_dir=plane.dip_dir,
+        crs=crs,
+    )
+    # True bearings are read at the top-left corner and applied at the
+    # centroid, 140 m away, where the convergence differs by ~0.001 degrees.
+    assert from_true_bearings.strike_grid == pytest.approx(37, abs=1e-2)
+    assert from_true_bearings.dip_dir_grid == pytest.approx(127, abs=1e-2)
+
+
 def test_plane_geojson_in_non_nz_crs():
     crs = pyproj.CRS.from_epsg(32719)
     plane = Plane.from_centroid_strike_dip(
