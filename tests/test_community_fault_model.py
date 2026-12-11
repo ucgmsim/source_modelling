@@ -70,14 +70,15 @@ def test_fault_sense_parse(sense: str, expected: MovementSense):
 @pytest.mark.parametrize(
     "point_b, expected",
     [
-        ([5_010_000, 1_500_000], 0.0),
-        ([5_000_000, 1_510_000], 90.0),
-        ([4_990_000, 1_500_000], 180.0),
-        ([5_000_000, 1_490_000], 270.0),
+        ([1_500_000, 5_010_000], 0.0),
+        ([1_510_000, 5_000_000], 90.0),
+        ([1_500_000, 4_990_000], 180.0),
+        ([1_490_000, 5_000_000], 270.0),
     ],
 )
 def test_line_segment_strike(point_b: list[float], expected: float):
-    strike = community_fault_model.line_segment_strike([5_000_000, 1_500_000], point_b)
+    # Points are NZTM (easting, northing).
+    strike = community_fault_model.line_segment_strike([1_500_000, 5_000_000], point_b)
     # Allow for NZTM grid convergence (< ~3 degrees in New Zealand).
     misfit = (strike - expected + 180) % 360 - 180
     assert abs(misfit) < 3
@@ -145,7 +146,7 @@ def _cfm_properties(**overrides: object) -> dict[str, object]:
 
 
 def _write_cfm(path: Path, features: list[tuple[np.ndarray, dict[str, object]]]):
-    """Write (northing, easting) traces and properties as a CFM-like GeoJSON file."""
+    """Write NZTM (easting, northing) traces and properties as a CFM-like GeoJSON file."""
     feature_collection = {
         "type": "FeatureCollection",
         "features": [
@@ -154,7 +155,7 @@ def _write_cfm(path: Path, features: list[tuple[np.ndarray, dict[str, object]]])
                 "geometry": {
                     "type": "LineString",
                     # GeoJSON stores (x=easting, y=northing).
-                    "coordinates": trace[:, ::-1].tolist(),
+                    "coordinates": trace.tolist(),
                 },
                 "properties": properties,
             }
@@ -165,16 +166,16 @@ def _write_cfm(path: Path, features: list[tuple[np.ndarray, dict[str, object]]])
 
 
 def _trace_with_strike(target_strike: float) -> np.ndarray:
-    """Return a 10 km (northing, easting) trace whose strike is target_strike."""
-    start = np.array([5_180_000.0, 1_570_000.0])
+    """Return a 10 km NZTM (easting, northing) trace whose strike is target_strike."""
+    start = np.array([1_570_000.0, 5_180_000.0])
     grid_bearing = target_strike
     end = start
     error = np.inf
     # Correct the NZTM grid bearing for grid convergence until the
-    # great-circle strike matches the target.
+    # true strike matches the target.
     for _ in range(10):
         direction = np.radians(grid_bearing)
-        end = start + 10_000.0 * np.array([np.cos(direction), np.sin(direction)])
+        end = start + 10_000.0 * np.array([np.sin(direction), np.cos(direction)])
         strike = community_fault_model.line_segment_strike(start, end)
         error = (strike - target_strike + 180) % 360 - 180
         grid_bearing -= error
