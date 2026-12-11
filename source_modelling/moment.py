@@ -40,7 +40,8 @@ def find_connected_faults(
     Parameters
     ----------
     faults : dict[str, sources.Fault]
-        A dictionary mapping fault names to `sources.Fault` objects.
+        A dictionary mapping fault names to `sources.Fault` objects. All
+        faults must have the same CRS; distances are measured in it.
     separation_distance : float, optional
         The maximum allowable distance (in kilometers) between two faults for
         them to be considered connected. Defaults to 2.0 km. This distance
@@ -62,6 +63,10 @@ def find_connected_faults(
         interconnected faults. The elements in the sets are the fault names
         (strings) provided in the input `faults` dictionary.
 
+    Raises
+    ------
+    ValueError
+        If the faults do not all have the same CRS.
     """
     fault_names = list(faults)
     fault_components: DisjointSet[str] = DisjointSet(fault_names)

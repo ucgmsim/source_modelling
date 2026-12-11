@@ -23,8 +23,8 @@ import networkx as nx
 import numpy as np
 from networkx.algorithms.tree import mst
 
-from qcore import coordinates
 from source_modelling import sources
+from source_modelling.crs import check_same_crs, wgs_depth_to_projected
 
 DistanceGraph = dict[str, dict[str, float]]
 Tree = dict[str, str | None]
@@ -424,8 +424,9 @@ def distance_between(
     """
     Calculate the distance between two points on different sources.
 
-    This function converts local fault coordinates to global WGS84 coordinates
-    and then calculates the distance between these global points.
+    This function converts local fault coordinates to coordinates in the
+    projected CRS of the sources and returns the straight-line (3D)
+    distance between them in that CRS.
 
     Parameters
     ----------
@@ -442,14 +443,20 @@ def distance_between(
     -------
     float
         The distance between the two points in metres.
+
+    Raises
+    ------
+    ValueError
+        If the sources do not have the same CRS.
     """
-    global_point_a = source_a.fault_coordinates_to_wgs_depth_coordinates(source_a_point)
-    global_point_b = source_b.fault_coordinates_to_wgs_depth_coordinates(source_b_point)
-    return float(
-        coordinates.distance_between_wgs_depth_coordinates(
-            global_point_a, global_point_b
-        )
+    crs = check_same_crs(source_a, source_b)
+    point_a = wgs_depth_to_projected(
+        source_a.fault_coordinates_to_wgs_depth_coordinates(source_a_point), crs
     )
+    point_b = wgs_depth_to_projected(
+        source_b.fault_coordinates_to_wgs_depth_coordinates(source_b_point), crs
+    )
+    return float(np.linalg.norm(point_a - point_b))
 
 
 def sample_rupture_propagation(
@@ -471,6 +478,7 @@ def sample_rupture_propagation(
     ----------
     sources_map : dict[str, sources.IsSource]
         A mapping of fault names to their corresponding source objects.
+        All sources must have the same CRS; distances are measured in it.
     initial_source : str, optional
         The fault to use as the root of the rupture tree. If not provided, the root
         is selected randomly based on the possible valid rupture trees.
@@ -492,6 +500,12 @@ def sample_rupture_propagation(
     Tree
         A tree representing rupture causality, where each node's value is its
         parent in the tree. The root has a value of `None`.
+
+    Raises
+    ------
+    ValueError
+        If both `initial_source` and `initial_source_distribution` are
+        given, or if the sources do not all have the same CRS.
     """
 
     if initial_source and initial_source_distribution:
