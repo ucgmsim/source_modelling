@@ -351,7 +351,7 @@ def test_segment_as_plane_geometry():
     for segment in fsp_file.segments:
         assert segment.top_centre is not None and segment.dtop is not None
         plane = segment.as_plane()
-        assert (plane.dip_dir_nztm - plane.strike_nztm) % 360 == pytest.approx(
+        assert (plane.dip_dir_grid - plane.strike_grid) % 360 == pytest.approx(
             90, abs=1e-3
         )
         assert plane.dip == pytest.approx(segment.dip)

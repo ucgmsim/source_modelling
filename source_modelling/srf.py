@@ -26,14 +26,26 @@ Classes: ``SrfFile`` (representation of an SRF file).
 Functions: ``read_srf`` (read an SRF file into memory), ``write_srf`` (write an SRF
 object to a filepath).
 
+**Coordinate reference system**
+
+An SRF file stores WGS84 latitudes and longitudes, and true (geodetic)
+strikes, but no projected CRS. ``SrfFile.planes`` and ``SrfFile.geometry``
+are in a projected CRS, the ``crs`` of the ``SrfFile``. It is EPSG:2193
+(NZTM) unless you pass another to ``read_srf`` (or ``SrfFile.from_file``,
+``SrfFile.from_hdf5``, or the ``SrfFile`` constructor). Use a CRS with
+little scale distortion over the rupture, for example the local UTM zone
+outside New Zealand. See :mod:`source_modelling.crs` for the conventions.
+
 Examples
 --------
 >>> srf_file = srf.read_srf('/path/to/srf')
 >>> srf_file.points['tinit'].max() # get the last time any point in the SRF ruptures
 >>> srf_file.points['tinit'] += 1 # delay all points by one second
->>> coordinates.wgs_depth_to_nztm(srf_file.header[['elat', 'elon']].to_numpy())
-#   ^ get the coordinates all the fault plane centres in the rupture in NZTM format
+>>> crs.wgs_depth_to_projected(srf_file.header[['elat', 'elon']].to_numpy(), srf_file.crs)
+#   ^ get the (easting, northing) of all the fault plane centres in the SRF's CRS
 # etc...
+>>> chile_srf = srf.read_srf('/path/to/chile.srf', crs=pyproj.CRS.from_epsg(32719))
+#   ^ planes and geometry in UTM zone 19S
 >>> srf.write_srf('/path/to/srf', srf_file)
 """
 
@@ -46,12 +58,18 @@ from typing import Self
 
 import numpy as np
 import pandas as pd
+import pyproj
 import scipy as sp
 import shapely
 import xarray as xr
 
-from qcore import coordinates
 from source_modelling import parse_utils, srf_parser
+from source_modelling.crs import (
+    DEFAULT_CRS,
+    true_to_grid_bearing,
+    validate_crs,
+    wgs_depth_to_projected,
+)
 from source_modelling.sources import Plane
 
 SW4_PLANE_DTYPE = np.dtype(
@@ -242,6 +260,11 @@ class SrfFile:
         absolute time t = j * dt. The non-zero entries of row i start at column
         floor(tinit / dt), where tinit is the rupture initiation time of the ith patch.
 
+    crs : pyproj.CRS, default EPSG:2193
+        The projected CRS of ``planes`` and ``geometry``. The SRF format
+        does not record a CRS, so it is set by the reader (``read_srf``,
+        ``from_file`` or ``from_hdf5``) or here. It is not written to disk.
+
     References
     ----------
     SRF File Format Doc: https://wiki.canterbury.ac.nz/display/QuakeCore/File+Formats+Used+On+GM
@@ -251,15 +274,31 @@ class SrfFile:
     header: pd.DataFrame
     points: pd.DataFrame
     slipt1_array: sp.sparse.csr_array
+    crs: pyproj.CRS = DEFAULT_CRS
+
+    def __post_init__(self) -> None:
+        """Check that the CRS is a projected CRS.
+
+        Raises
+        ------
+        ValueError
+            If ``crs`` is not a projected CRS.
+        """
+        self.crs = validate_crs(self.crs)
 
     @classmethod
-    def from_file(cls, srf_ffp: Path | str | Buffer) -> Self:
+    def from_file(
+        cls, srf_ffp: Path | str | Buffer, *, crs: pyproj.CRS = DEFAULT_CRS
+    ) -> Self:
         """Read an srf file from a filepath.
 
         Parameters
         ----------
         srf_ffp : Path | str | Buffer
             Either a path-like pointing to a file, or a buffer containing raw SRF bytes.
+        crs : pyproj.CRS, default EPSG:2193
+            The projected CRS of the planes and geometry of the SRF. The
+            file does not record one.
 
         Returns
         -------
@@ -337,6 +376,7 @@ class SrfFile:
             headers,
             points_df,
             slipt1_array,
+            crs=crs,
         )
 
     def write_srf(self, srf_ffp: str | Path) -> None:
@@ -490,7 +530,7 @@ class SrfFile:
         )
 
     @classmethod
-    def from_hdf5(cls, hdf5_ffp: Path) -> Self:
+    def from_hdf5(cls, hdf5_ffp: Path, *, crs: pyproj.CRS = DEFAULT_CRS) -> Self:
         """
         Reads an SRFFile object from an HDF5 file.
 
@@ -498,6 +538,9 @@ class SrfFile:
         ----------
         hdf5_ffp : Path
             The file path to the HDF5 file.
+        crs : pyproj.CRS, default EPSG:2193
+            The projected CRS of the planes and geometry of the SRF. The
+            file does not record one.
 
         Returns
         -------
@@ -545,6 +588,7 @@ class SrfFile:
             header=header_df,
             points=points_df,
             slipt1_array=slipt1_array,
+            crs=crs,
         )
 
     def to_xarray(self, include_slip_time_function: bool = True) -> xr.Dataset:
@@ -612,7 +656,11 @@ class SrfFile:
 
     @property
     def geometry(self) -> shapely.Geometry:
-        """shapely.Geometry: The shapely geometry of all segments in the SRF."""
+        """shapely.Geometry: The geometry of all segments in the SRF.
+
+        In (easting, northing) coordinates of ``crs``, the same order as
+        :attr:`source_modelling.sources.Plane.geometry`.
+        """
         polygons = []
         for i, segment in enumerate(self.segments):
             header = self.header.iloc[i]
@@ -625,12 +673,12 @@ class SrfFile:
             )
             if header["dip"] == 90:
                 polygons.append(
-                    shapely.LineString(coordinates.wgs_depth_to_nztm(corners[:2]))
+                    shapely.LineString(wgs_depth_to_projected(corners[:2], self.crs))
                 )
             else:
                 polygons.append(
                     shapely.convex_hull(
-                        shapely.MultiPoint(coordinates.wgs_depth_to_nztm(corners))
+                        shapely.MultiPoint(wgs_depth_to_projected(corners, self.crs))
                     )
                 )
         return shapely.union_all(polygons).normalize()
@@ -652,7 +700,7 @@ class SrfFile:
 
     @property
     def planes(self) -> list[Plane]:
-        """list[Plane]: The list of planes in the SRF."""
+        """list[Plane]: The list of planes in the SRF, in the CRS ``crs``."""
         # The following method relies as little as possible on the SRF header
         # values. This is because they frequently lie! See the darfield SRF
         # in the test cases for examples of this
@@ -662,11 +710,11 @@ class SrfFile:
             ndip = segment_header["ndip"]
             if nstk == 1 and ndip > 1:
                 # If the number of strike points is 1, we have to rely on the segment header for strike.
+                # The header strike is a true bearing; convert it to a grid
+                # bearing with the convergence at the header centroid.
                 centroid = segment_header[["elat", "elon"]].to_numpy()
-                strike_nztm = coordinates.great_circle_bearing_to_nztm_bearing(
-                    centroid,
-                    segment_header["len"],
-                    segment_header["stk"],
+                strike_grid = true_to_grid_bearing(
+                    centroid, segment_header["stk"], self.crs
                 )
                 strike_direction = (
                     segment_header["len"]
@@ -674,23 +722,16 @@ class SrfFile:
                     / 2
                     * np.array(
                         [
-                            np.cos(np.radians(strike_nztm)),
-                            np.sin(np.radians(strike_nztm)),
+                            np.sin(np.radians(strike_grid)),
+                            np.cos(np.radians(strike_grid)),
                             0,
                         ]
                     )
                 )
-                top = coordinates.wgs_depth_to_nztm(
-                    segment[["lat", "lon", "dep"]].iloc[0].values
-                    * np.array([1, 1, 1000])
-                )
-                next = coordinates.wgs_depth_to_nztm(
-                    segment[["lat", "lon", "dep"]].iloc[1].values
-                    * np.array([1, 1, 1000])
-                )
-                bottom = coordinates.wgs_depth_to_nztm(
-                    segment[["lat", "lon", "dep"]].iloc[-1].values
-                    * np.array([1, 1, 1000])
+                top, next, bottom = wgs_depth_to_projected(
+                    segment[["lat", "lon", "dep"]].iloc[[0, 1, -1]].values
+                    * np.array([1, 1, 1000]),
+                    self.crs,
                 )
                 dip_direction = (next - top) / 2
                 planes.append(
@@ -702,7 +743,8 @@ class SrfFile:
                                 bottom - strike_direction + dip_direction,
                                 bottom + strike_direction + dip_direction,
                             ]
-                        )
+                        ),
+                        crs=self.crs,
                     )
                 )
             elif ndip == 1:
@@ -718,19 +760,21 @@ class SrfFile:
                         segment_header["wid"],
                         dtop=segment_header["dtop"],
                         strike=segment_header["stk"],
+                        crs=self.crs,
                     )
                 )
             else:
                 # These points are the outer-most points and centres of the
                 # corner patches in the SRF (* in the diagram below).
-                corners = coordinates.wgs_depth_to_nztm(
+                corners = wgs_depth_to_projected(
                     segment[["lat", "lon", "dep"]]
                     .iloc[[0, nstk - 1, nstk * (ndip - 1), nstk * ndip - 1]]
-                    .values
+                    .values,
+                    self.crs,
                 ) * np.array([1, 1, 1000])
                 # These points are the next step inside the SRF from the corners
                 # (marked . in the diagram below).
-                interior = coordinates.wgs_depth_to_nztm(
+                interior = wgs_depth_to_projected(
                     segment[["lat", "lon", "dep"]]
                     .iloc[
                         [
@@ -740,7 +784,8 @@ class SrfFile:
                             nstk * (ndip - 1) - 2,
                         ]
                     ]
-                    .values
+                    .values,
+                    self.crs,
                 ) * np.array([1, 1, 1000])
                 #
                 # ┌─────────────────┐
@@ -757,24 +802,27 @@ class SrfFile:
                 # └─────────────────┘
                 # the difference (corners - interior) / 2 is half the distance
                 # between patch centres, distance between patch centre and patch corners.
-                planes.append(Plane(corners + (corners - interior) / 2))
+                planes.append(Plane(corners + (corners - interior) / 2, crs=self.crs))
         return planes
 
 
-def read_srf(srf_ffp: Path | str | Buffer) -> SrfFile:
+def read_srf(srf_ffp: Path | str | Buffer, *, crs: pyproj.CRS = DEFAULT_CRS) -> SrfFile:
     """Read an SRF file into an SrfFile object.
 
     Parameters
     ----------
     srf_ffp : Path | str | Buffer
         The filepath of the SRF file, or a buffer containing raw SRF bytes.
+    crs : pyproj.CRS, default EPSG:2193
+        The projected CRS of the planes and geometry of the SRF. The SRF
+        format does not record one, so it must be given here.
 
     Returns
     -------
     SrfFile
         The parsed SRF file.
     """
-    return SrfFile.from_file(srf_ffp)
+    return SrfFile.from_file(srf_ffp, crs=crs)
 
 
 def write_srf(srf_ffp: str | Path, srf: SrfFile) -> None:
