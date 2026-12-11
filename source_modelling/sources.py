@@ -918,6 +918,46 @@ class Plane:
         """np.ndarray: The center of the fault plane."""
         return self.fault_coordinates_to_wgs_depth_coordinates(np.array([1 / 2, 1 / 2]))
 
+    def patch_centres(self, nx: int, ny: int) -> np.ndarray:
+        """Return the centres of a grid of equal patches covering the plane.
+
+        The plane is split into ``nx`` patches along strike and ``ny``
+        patches down dip. The grid is laid out in the plane's projected
+        CRS (``crs``), so the patch sizes are lengths in that CRS, and the
+        centres are then converted to WGS84.
+
+        Parameters
+        ----------
+        nx : int
+            Number of patches along strike.
+        ny : int
+            Number of patches down dip.
+
+        Returns
+        -------
+        np.ndarray
+            The (lat, lon, depth) patch centres, with shape (ny, nx, 3).
+            Entry ``[j, i]`` is the centre of the ``i``-th patch along
+            strike in the ``j``-th row down dip, at fault coordinates
+            ``((i + 1/2) / nx, (j + 1/2) / ny)``. Depth is in metres.
+
+        Raises
+        ------
+        ValueError
+            If ``nx`` or ``ny`` is less than one.
+        """
+        if nx < 1 or ny < 1:
+            raise ValueError(f"nx and ny must be at least 1, got {nx=} and {ny=}.")
+        strike_coordinate, dip_coordinate = np.meshgrid(
+            (np.arange(nx) + 0.5) / nx, (np.arange(ny) + 0.5) / ny
+        )
+        fault_coordinates = np.column_stack(
+            (strike_coordinate.ravel(), dip_coordinate.ravel())
+        )
+        return self.fault_coordinates_to_wgs_depth_coordinates(
+            fault_coordinates
+        ).reshape((ny, nx, 3))
+
     def fault_coordinates_to_wgs_depth_coordinates(
         self, plane_coordinates: np.ndarray
     ) -> np.ndarray:
