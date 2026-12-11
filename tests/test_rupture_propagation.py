@@ -4,12 +4,14 @@ import random
 import hypothesis_networkx as hnx
 import networkx as nx
 import numpy as np
+import pyproj
 import pytest
 import scipy as sp
 from hypothesis import strategies as st
 from networkx.algorithms.tree import mst
 
 from source_modelling import rupture_propagation, sources
+from source_modelling.crs import DEFAULT_CRS
 
 random_strongly_connected_graph = hnx.graph_builder(
     graph_type=nx.Graph,
@@ -933,3 +935,72 @@ def test_sample_rupture_propagation_rejects_source_and_distribution():
             initial_source="A",
             initial_source_distribution={"A": 0.5, "B": 0.5},
         )
+
+
+def _point(lat: float, lon: float, depth: float, crs: pyproj.CRS) -> sources.Point:
+    return sources.Point.from_lat_lon_depth(
+        np.array([lat, lon, depth]),
+        crs=crs,
+        length_m=1000.0,
+        width_m=1000.0,
+        strike=0.0,
+        dip=90.0,
+        dip_dir=0.0,
+    )
+
+
+def _utm_points(lons: list[float]) -> list[sources.Point]:
+    crs = pyproj.CRS.from_epsg(32719)  # UTM zone 19S, Santiago, Chile
+    return [_point(-33.45, lon, 5000.0, crs) for lon in lons]
+
+
+def test_distance_between_measures_in_source_crs():
+    """Distances are measured in the sources' CRS, not NZTM."""
+    a, b = _utm_points([-70.66, -70.56])
+    distance = rupture_propagation.distance_between(
+        a, b, np.array([0.5, 0.5]), np.array([0.5, 0.5])
+    )
+    assert distance == pytest.approx(np.linalg.norm(a.bounds - b.bounds))
+    # Against the WGS84 geodesic: UTM scale error is below 0.1% here,
+    # where NZTM would be about 50% too long.
+    _, _, geodesic = pyproj.Geod(ellps="WGS84").inv(-70.66, -33.45, -70.56, -33.45)
+    assert distance == pytest.approx(geodesic, rel=1e-3)
+
+
+def test_distance_between_default_crs_unchanged():
+    """In EPSG:2193 the distance is the NZTM distance qcore computed."""
+    from qcore import coordinates
+
+    a = _point(-41.2865, 174.7762, 1000.0, DEFAULT_CRS)
+    b = _point(-41.3, 174.8, 3000.0, DEFAULT_CRS)
+    distance = rupture_propagation.distance_between(
+        a, b, np.array([0.5, 0.5]), np.array([0.5, 0.5])
+    )
+    assert distance == pytest.approx(
+        coordinates.distance_between_wgs_depth_coordinates(a.centroid, b.centroid),
+        abs=1e-6,
+    )
+
+
+def test_distance_between_rejects_mixed_crs():
+    (utm,) = _utm_points([-70.66])
+    nztm = _point(-41.2865, 174.7762, 1000.0, DEFAULT_CRS)
+    with pytest.raises(ValueError, match="same CRS"):
+        rupture_propagation.distance_between(
+            utm, nztm, np.array([0.5, 0.5]), np.array([0.5, 0.5])
+        )
+    with pytest.raises(ValueError, match="same CRS"):
+        rupture_propagation.sample_rupture_propagation({"utm": utm, "nztm": nztm})
+
+
+def test_sample_rupture_propagation_in_non_nz_crs():
+    """The jump limit (metres) applies to distances in the sources' CRS."""
+    # 0.1 degrees of longitude at 33.45S is about 9.3 km: a, b and c are a
+    # chain with 9.3 km jumps, below the 15 km limit; a to c is 18.6 km.
+    a, b, c = _utm_points([-70.76, -70.66, -70.56])
+    tree = rupture_propagation.sample_rupture_propagation(
+        {"a": a, "b": b, "c": c},
+        initial_source="a",
+        strategy="maximising",
+    )
+    assert tree == {"a": None, "b": "a", "c": "b"}
