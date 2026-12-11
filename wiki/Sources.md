@@ -157,9 +157,28 @@ source_b = Fault(...)
 point_on_a_local, point_on_b_local = sources.closest_point_between_sources(
     source_a, source_b
 )
-distance_between_sources = coordinates.distance_between_wgs_depth_coordinates(
-    source_a.fault_local_coordinates_to_wgs_depth_coordinates(point_on_a_local),
-    source_b.fault_local_coordinates_to_wgs_depth_coordinates(point_on_b_local),
+# The distance (in metres) is measured in the sources' CRS. Both sources must
+# have the same CRS.
+distance_between_sources = rupture_propagation.distance_between(
+    source_a, source_b, point_on_a_local, point_on_b_local
 )
+```
+
+Q: How can I split a plane into patches, for example for a GSF or stoch file?
+
+A: `Plane.patch_centres(nx, ny)` gives the (lat, lon, depth) centres of an `nx` by `ny` grid of equal patches, laid out in the plane's CRS. `gsf.source_to_gsf_dataframe` and `StochFile.patch_centres` use it, so GSF `sub_dx` and `sub_dy` are lengths in the source's CRS.
+
+Q: How do I read an SRF, stoch or FSP file for a rupture outside New Zealand?
+
+A: These formats store latitudes, longitudes and true strikes, but no projected CRS, so pass one when you read the file. It defaults to EPSG:2193 (NZTM).
+
+```python
+crs = pyproj.CRS.from_epsg(32719)  # UTM zone 19S, central Chile
+srf_planes = srf.read_srf("rupture.srf", crs=crs).planes
+stoch_planes = stoch.StochFile.from_file("rupture.stoch", crs=crs).planes
+fsp_planes = [
+    segment.as_plane(crs=crs)
+    for segment in fsp.FSPFile.read_from_file("event.fsp").segments
+]
 ```
 
