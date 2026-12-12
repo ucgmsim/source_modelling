@@ -133,8 +133,8 @@ class Segment:
             self.length,
             self.width,
             dtop=self.dtop,
-            strike_nztm=strike_nztm,
-            dip_dir_nztm=dip_dir,
+            strike_grid=strike_nztm,
+            dip_dir_grid=dip_dir,
         )
 
 

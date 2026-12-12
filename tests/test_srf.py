@@ -7,12 +7,19 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyproj
 import pytest
 import scipy as sp
 import shapely
 
-from qcore import coordinates, geo
+from qcore import geo
 from source_modelling import parse_utils, srf
+from source_modelling.crs import (
+    DEFAULT_CRS,
+    grid_to_true_bearing,
+    wgs_depth_to_projected,
+)
+from source_modelling.sources import Plane
 
 SRF_DIR = Path(__file__).parent / "srfs"
 
@@ -124,7 +131,15 @@ def test_christchurch_srf():
         assert header["wid"] == pytest.approx(plane.width, abs=0.01)
         assert header["len"] == pytest.approx(plane.length, abs=0.01)
         assert header["dip"] == pytest.approx(plane.dip, abs=0.1)
-        assert header["stk"] == pytest.approx(plane.strike, abs=0.1)
+        # The header strike is a true bearing at the header centroid. The
+        # grid strike of the plane is constant, but its true bearing
+        # changes along the plane with the meridian convergence (by 0.13
+        # degrees over these 16 km), so convert it at the centroid.
+        # ``plane.strike`` is the true bearing at corners[0] (59.12).
+        assert header["stk"] == pytest.approx(
+            grid_to_true_bearing(plane.centroid, plane.strike_grid, plane.crs),
+            abs=0.1,
+        )
         assert header["dtop"] == pytest.approx(plane.corners[0, -1] / 1000, abs=0.1)
 
 
@@ -308,13 +323,14 @@ def test_srf_geometry():
     assert not geometry.is_empty, "Geometry should not be empty"
     assert geometry.is_valid, "Geometry should be valid"
 
-    # Check that geometry roughly matches expected bounds
-    nztm_points = coordinates.wgs_depth_to_nztm(points[["lat", "lon"]].values)
+    # Check that geometry roughly matches expected bounds, in (easting,
+    # northing) order.
+    projected_points = wgs_depth_to_projected(points[["lat", "lon"]].values)
     (min_x, min_y, max_x, max_y) = shapely.bounds(geometry)
-    assert min_x == nztm_points[:, 0].min()
-    assert min_y == nztm_points[:, 1].min()
-    assert max_x == nztm_points[:, 0].max()
-    assert max_y == nztm_points[:, 1].max()
+    assert min_x == projected_points[:, 0].min()
+    assert min_y == projected_points[:, 1].min()
+    assert max_x == projected_points[:, 0].max()
+    assert max_y == projected_points[:, 1].max()
 
 
 def test_srf_dip_90_geometry():
@@ -368,9 +384,10 @@ def test_srf_dip_90_geometry():
     assert not geometry.is_empty, "Geometry should not be empty"
     assert geometry.is_valid, "Geometry should be valid"
 
-    # Check that geometry roughly matches expected bounds
-    nztm_points = coordinates.wgs_depth_to_nztm(points[["lat", "lon"]].values)
-    for point in nztm_points:
+    # Check that geometry roughly matches expected bounds, in (easting,
+    # northing) order.
+    projected_points = wgs_depth_to_projected(points[["lat", "lon"]].values)
+    for point in projected_points:
         assert shapely.contains(geometry, shapely.Point(point)) or shapely.contains(
             shapely.boundary(geometry), shapely.Point(point)
         )
@@ -1051,3 +1068,161 @@ def test_hdf5_import_error_note(monkeypatch: pytest.MonkeyPatch):
         "pip install source-modelling[hdf5]."
     )
     assert exc_info.value.__notes__ == [expected_note]
+
+
+UTM_19S = pyproj.CRS.from_epsg(32719)
+
+
+def _srf_from_plane(plane: Plane, nstk: int, ndip: int) -> srf.SrfFile:
+    """Build an SRF whose patch centres tile ``plane`` (lat/lon only)."""
+    strike_centres = (np.arange(nstk) + 0.5) / nstk
+    dip_centres = (np.arange(ndip) + 0.5) / ndip
+    local = np.array([[s, d] for d in dip_centres for s in strike_centres])
+    lat_lon_depth = plane.fault_coordinates_to_wgs_depth_coordinates(local)
+    n = len(local)
+    centroid = plane.centroid
+    header = pd.DataFrame(
+        [
+            {
+                "elon": centroid[1],
+                "elat": centroid[0],
+                "nstk": nstk,
+                "ndip": ndip,
+                "len": plane.length,
+                "wid": plane.width,
+                "stk": plane.strike,
+                "dip": plane.dip,
+                "dtop": plane.top_m / 1000,
+                "shyp": 0.0,
+                "dhyp": plane.width / 2,
+            }
+        ]
+    )
+    points = pd.DataFrame(
+        {
+            "lon": lat_lon_depth[:, 1],
+            "lat": lat_lon_depth[:, 0],
+            "dep": lat_lon_depth[:, 2] / 1000,
+            "stk": np.full(n, plane.strike),
+            "dip": np.full(n, plane.dip),
+            "area": np.full(n, plane.area * 1e10 / n),
+            "tinit": np.zeros(n),
+            "dt": np.full(n, 0.1),
+            "rake": np.full(n, 90.0),
+            "slip": np.ones(n),
+            "rise": np.full(n, 0.1),
+        }
+    )
+    slip = sp.sparse.csr_array(np.ones((n, 1)))
+    return srf.SrfFile("1.0", header, points, slip, crs=plane.crs)
+
+
+def test_read_srf_with_non_default_crs(tmp_path: Path):
+    """An SRF for a Chilean fault read in UTM 19S has the correct planes."""
+    source = Plane.from_centroid_strike_dip(
+        np.array([-33.45, -70.66, 10.0]), 30, 40, 20, strike=20, crs=UTM_19S
+    )
+    out = tmp_path / "chile.srf"
+    srf.write_srf(out, _srf_from_plane(source, 40, 20))
+
+    srf_file = srf.read_srf(out, crs=UTM_19S)
+    assert srf_file.crs == UTM_19S
+    (plane,) = srf_file.planes
+    assert plane.crs == UTM_19S
+    # The geometry joins the corner patch centres, inside the plane outline.
+    assert shapely.contains(shapely.buffer(plane.geometry, 1), srf_file.geometry)
+
+    # The corners agree with the lat/lon of the source written to the file
+    # (to within the SRF's float32 lat/lon precision, < 1 m).
+    corners = plane.corners
+    expected_corners = source.corners
+    geod = pyproj.Geod(ellps="WGS84")
+    _, _, corner_errors = geod.inv(
+        corners[:, 1], corners[:, 0], expected_corners[:, 1], expected_corners[:, 0]
+    )
+    assert np.max(corner_errors) < 1.0
+    assert corners[:, 2] == pytest.approx(expected_corners[:, 2], abs=1.0)
+    # The corner patch centres in the file lie half a patch inside the corners.
+    first_patch = srf_file.points[["lat", "lon", "dep"]].iloc[0].to_numpy()
+    assert plane.wgs_depth_coordinates_to_fault_coordinates(
+        first_patch * np.array([1, 1, 1000])
+    ) == pytest.approx([0.5 / 40, 0.5 / 20], abs=1e-4)
+
+    # Length and width agree with WGS84 geodesics and the header.
+    _, _, top_length = geod.inv(
+        corners[0, 1], corners[0, 0], corners[1, 1], corners[1, 0]
+    )
+    assert plane.length * 1000 == pytest.approx(top_length, rel=1e-3)
+    assert plane.length == pytest.approx(srf_file.header["len"].iloc[0], rel=1e-4)
+    assert plane.width == pytest.approx(srf_file.header["wid"].iloc[0], rel=1e-4)
+    assert plane.strike == pytest.approx(srf_file.header["stk"].iloc[0], abs=0.01)
+    assert plane.dip == pytest.approx(30, abs=0.01)
+
+    # NZTM is the wrong CRS here: the same file read with the default CRS
+    # gives a plane far too long.
+    nztm_plane = srf.read_srf(out).planes[0]
+    assert nztm_plane.crs == DEFAULT_CRS
+    assert nztm_plane.length > 1.2 * plane.length
+
+
+def test_srf_crs_default_and_validation():
+    """read_srf defaults to the default CRS and rejects a geographic CRS."""
+    srf_file = srf.read_srf(SRF_DIR / "3468575.srf")
+    assert srf_file.crs == DEFAULT_CRS
+    assert all(plane.crs == DEFAULT_CRS for plane in srf_file.planes)
+    # Passing the default explicitly changes nothing.
+    explicit = srf.read_srf(SRF_DIR / "3468575.srf", crs=DEFAULT_CRS)
+    for plane, explicit_plane in zip(srf_file.planes, explicit.planes):
+        assert plane.bounds == pytest.approx(explicit_plane.bounds)
+    with pytest.raises(ValueError, match="projected CRS"):
+        srf.read_srf(SRF_DIR / "3468575.srf", crs=pyproj.CRS.from_epsg(4326))
+
+
+@pytest.mark.parametrize("srf_name", ["3468575.srf", "3366146.srf", "rupture_1.srf"])
+def test_srf_geometry_matches_plane_geometry(srf_name: str):
+    """SrfFile.geometry is in (easting, northing) order, like Plane.geometry."""
+    srf_file = srf.read_srf(SRF_DIR / srf_name)
+    planes_geometry = shapely.union_all([plane.geometry for plane in srf_file.planes])
+    # The SRF geometry joins the corner patch centres, so it lies inside the
+    # plane outlines, half a patch in from their edges.
+    assert shapely.contains(shapely.buffer(planes_geometry, 1), srf_file.geometry)
+    # The corner patch centres of every segment, projected to (easting,
+    # northing) with pyproj, are on the geometry.
+    transformer = pyproj.Transformer.from_crs(4326, 2193, always_xy=True)
+    for (_, header), segment in zip(srf_file.header.iterrows(), srf_file.segments):
+        nstk, ndip = header["nstk"], header["ndip"]
+        lat_lon = (
+            segment[["lat", "lon"]]
+            .iloc[[0, nstk - 1, nstk * (ndip - 1), nstk * ndip - 1]]
+            .to_numpy()
+        )
+        easting, northing = transformer.transform(lat_lon[:, 1], lat_lon[:, 0])
+        corner_points = shapely.points(np.column_stack([easting, northing]))
+        assert np.all(shapely.dwithin(srf_file.geometry, corner_points, 1e-6))
+
+
+def test_srf_geometry_in_non_default_crs():
+    """SrfFile.geometry is in the SRF's CRS."""
+    source = Plane.from_centroid_strike_dip(
+        np.array([-33.45, -70.66, 10.0]), 30, 40, 20, strike=20, crs=UTM_19S
+    )
+    srf_file = _srf_from_plane(source, 8, 4)
+    assert shapely.contains(
+        shapely.buffer(srf_file.planes[0].geometry, 1), srf_file.geometry
+    )
+    assert shapely.area(srf_file.geometry) == pytest.approx(
+        shapely.area(source.geometry) * (7 / 8) * (3 / 4), rel=1e-3
+    )
+
+
+@requires_hdf5
+def test_hdf5_read_with_crs(tmp_path: Path):
+    """from_hdf5 takes the CRS as an argument; the file does not store it."""
+    christchurch_srf = srf.read_srf(SRF_DIR / "3468575.srf")
+    out = tmp_path / "christchurch.h5"
+    christchurch_srf.write_hdf5(out, include_slip_time_function=False)
+    assert srf.SrfFile.from_hdf5(out).crs == DEFAULT_CRS
+    utm_59s = pyproj.CRS.from_epsg(32759)
+    reread = srf.SrfFile.from_hdf5(out, crs=utm_59s)
+    assert reread.crs == utm_59s
+    assert reread.planes[0].crs == utm_59s

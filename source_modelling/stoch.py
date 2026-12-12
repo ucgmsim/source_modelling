@@ -196,12 +196,14 @@ def _plane_from_header(header: StochHeader) -> Plane:
     half_trace = 1000 * length / 2 * np.array([np.cos(strike_rad), np.sin(strike_rad)])
     top_centre_nztm = coordinates.wgs_depth_to_nztm(top_centre)
     vertical = np.isclose(header.dip, 90)
-    return Plane.from_nztm_trace(
-        np.vstack([top_centre_nztm - half_trace, top_centre_nztm + half_trace]),
+    trace_nztm = np.vstack([top_centre_nztm - half_trace, top_centre_nztm + half_trace])
+    # Plane.from_projected_trace takes (easting, northing) coordinates.
+    return Plane.from_projected_trace(
+        trace_nztm[:, ::-1],
         dtop=header.dtop,
         dbottom=header.dtop + width * np.sin(np.radians(header.dip)),
         dip=header.dip,
-        dip_dir_nztm=0.0 if vertical else (strike_nztm + 90) % 360,
+        dip_dir_grid=0.0 if vertical else (strike_nztm + 90) % 360,
     )
 
 
