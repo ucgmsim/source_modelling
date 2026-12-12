@@ -22,7 +22,7 @@ train/test split. The mapped crustal faults say less about deeper events,
 so the log-odds are then scaled by a depth temperature
 (`source_modelling.focal_mechanism.depth_temperature`) fitted to the
 out-of-fold log-odds. The weights and temperature are exported to
-``source_modelling/NZ_CFM/nodal_plane_model.json``.
+``source_modelling/data/nz/nodal_plane_model.json``.
 """
 
 import argparse
@@ -89,7 +89,7 @@ def main() -> None:
         "--labelled", type=Path, default=REPO / "tests/data/nodal_plane_labels.csv"
     )
     parser.add_argument(
-        "--output-dir", type=Path, default=REPO / "source_modelling/NZ_CFM"
+        "--output-dir", type=Path, default=REPO / "source_modelling/data/nz"
     )
     parser.add_argument("--no-export", action="store_true")
     args = parser.parse_args()
