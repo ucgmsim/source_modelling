@@ -5,6 +5,13 @@ as well as representing their contents.
 See http://equake-rc.info/SRCMOD/fileformats/fsp/
 for details on the FSP format.
 
+An FSP file stores WGS84 latitudes and longitudes and true (geodetic)
+strikes, but no projected CRS. ``Segment.as_plane`` builds its plane in the
+projected CRS given by its ``crs`` argument, EPSG:2193 (NZTM) by default.
+SRCMOD events are worldwide, so pass a CRS with little scale distortion over
+the event, for example the local UTM zone. See :mod:`source_modelling.crs`
+for the conventions.
+
 Classes
 -------
 - FSPFile: Representation of an FSP file.
@@ -29,8 +36,15 @@ from typing import IO
 import numpy as np
 import pandas as pd
 import parse
+import pyproj
 
-from qcore import coordinates
+from source_modelling.crs import (
+    DEFAULT_CRS,
+    projected_to_wgs_depth,
+    true_to_grid_bearing,
+    validate_crs,
+    wgs_depth_to_projected,
+)
 from source_modelling.sources import Plane
 
 HEADER_PATTERN = """EventTAG: {event_tag}
@@ -91,19 +105,33 @@ class Segment:
     subfaults: int | None = None
     """The number of subfaults in the segment."""
 
-    def as_plane(self) -> Plane:
+    def as_plane(self, *, crs: pyproj.CRS = DEFAULT_CRS) -> Plane:
         """Convert the segment to a Plane object.
 
         Note
         ----
         Only works for segments with a defined strike, dip, length,
-        width, and top_centre. Segments must be within the bounds of
-        NZTM coordinates to workflow reliably.
+        width, and top_centre. Choose a ``crs`` with little scale
+        distortion over the segment, for example the local UTM zone: the
+        default, NZTM, is only accurate in New Zealand.
+
+        Parameters
+        ----------
+        crs : pyproj.CRS, default EPSG:2193
+            The projected CRS of the plane. The FSP format does not record
+            one.
 
         Returns
         -------
         Plane
             The Plane object representing the segment.
+
+        Raises
+        ------
+        ValueError
+            If the segment is missing a required attribute, if ``crs`` is
+            not a projected CRS, or if the top centre of the segment is
+            outside the area ``crs`` can project.
         """
         if not (
             self.strike is not None
@@ -116,25 +144,28 @@ class Segment:
             raise ValueError(
                 "Cannot convert segment to Plane: missing required attributes."
             )
-        strike_nztm = coordinates.great_circle_bearing_to_nztm_bearing(
-            self.top_centre, self.length, self.strike
-        )
-        top_centre_nztm = coordinates.wgs_depth_to_nztm(self.top_centre)
-        dip_dir = strike_nztm + 90
+        crs = validate_crs(crs)
+        # The segment strike is a true bearing; convert it to a grid bearing
+        # with the convergence at the top centre.
+        strike_grid = true_to_grid_bearing(self.top_centre, self.strike, crs)
+        top_centre_projected = wgs_depth_to_projected(self.top_centre, crs)
+        dip_dir_grid = (strike_grid + 90) % 360
+        # Projected coordinates are (easting, northing), in metres.
         dip_direction = np.array(
-            [np.cos(np.radians(dip_dir)), np.sin(np.radians(dip_dir))]
+            [np.sin(np.radians(dip_dir_grid)), np.cos(np.radians(dip_dir_grid))]
         )
         km_to_m = 1000
         projected_width_m = self.width * km_to_m / 2 * np.cos(np.radians(self.dip))
-        centroid = projected_width_m * dip_direction + top_centre_nztm
+        centroid = projected_width_m * dip_direction + top_centre_projected
         return Plane.from_centroid_strike_dip(
-            coordinates.nztm_to_wgs_depth(centroid),
+            projected_to_wgs_depth(centroid, crs),
             self.dip,
             self.length,
             self.width,
             dtop=self.dtop,
-            strike_grid=strike_nztm,
-            dip_dir_grid=dip_dir,
+            strike_grid=strike_grid,
+            dip_dir_grid=dip_dir_grid,
+            crs=crs,
         )
 
 
