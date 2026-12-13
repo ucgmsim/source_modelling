@@ -25,9 +25,10 @@ interface slip. The crustal score ramps down from 20 km above to 20 km
 below the interface and from the Moho to the slab, and intraslab takes the
 remainder.
 
-Each loader takes a region key (see `source_modelling.regions`) and loads
-the New Zealand data (``"nz"``) by default: the New Zealand CFM, the
-Kermadec and Puysegur Slab2 grids and CRUST1.0 cropped to New Zealand.
+The slab geometry (`source_modelling.slab2`) and the CRUST1.0 Moho are
+global. The fault model and the nodal plane weights belong to a region (see
+`source_modelling.regions`); the classifier loads the New Zealand region
+(``"nz"``) by default.
 
 Examples
 --------
@@ -48,9 +49,8 @@ from __future__ import annotations
 import functools
 import json
 import warnings
-from collections.abc import Mapping
 from enum import Enum
-from typing import NamedTuple
+from importlib import resources
 
 import numpy as np
 import numpy.typing as npt
@@ -58,6 +58,7 @@ import pyproj
 import scipy as sp
 import shapely
 
+import source_modelling
 from qcore import geo
 from source_modelling import regions
 from source_modelling.community_fault_model import (
@@ -70,8 +71,9 @@ from source_modelling.crs import (
     check_same_crs,
     projected_to_wgs_depth,
     wgs_depth_to_projected,
+    wrap_longitude,
 )
-from source_modelling.regions import SeismogenicZone
+from source_modelling.slab2 import DEFAULT_SEISMOGENIC_ZONE, SlabModel
 
 DEFAULT_CENTROID_DEPTH_KM = 10.0
 """Depth assumed when a centroid is given without a depth."""
@@ -86,12 +88,6 @@ KAGAN_RAMP = ((30.0, 53.0), (1.0, 0.25))
 CRUSTAL_DEPTH_DIFFERENCE_RAMP = ((-20.0, 20.0), (1.0, 0.0))
 """Crustal score ramp (`np.interp` points) in the depth in km below the slab surface (Haynie et al. 2026, Table 1)."""
 
-
-SEISMOGENIC_ZONES = dict(regions.get_region("nz").seismogenic_zones)
-"""Seismogenic zone of each New Zealand Slab2 region (Hayes et al. 2018). Puysegur has no published rake, so it takes CatSep's default. Other regions keep theirs in `source_modelling.regions.Region.seismogenic_zones`."""
-
-DEFAULT_SEISMOGENIC_ZONE = SeismogenicZone(40.0, 90.0)
-"""Seismogenic zone of Slab2 regions without one in `SEISMOGENIC_ZONES` (CatSep's default)."""
 
 FAULT_NEIGHBOURS = 8
 """Number of nearest CFM fault segments used for the strike, dip and rake misfits."""
@@ -113,9 +109,7 @@ NODAL_PLANE_FEATURE_NAMES = [
 """Names, in order, of the per-plane misfits used by the nodal plane model."""
 
 
-def _wrap_longitude(lon: float, positive: bool) -> float:
-    """Wrap a longitude into 0..360 if ``positive``, else into -180..180."""
-    return lon % 360.0 if positive else ((lon + 180.0) % 360.0) - 180.0
+_MOHO_FILE = resources.files(source_modelling) / "data" / "global" / "crust1_moho.npz"
 
 
 class TectonicType(Enum):
@@ -196,149 +190,20 @@ def kagan_angle(plane_a: NodalPlane, plane_b: NodalPlane) -> float:
     return float(np.degrees((symmetries * rotation).magnitude().min()))
 
 
-class SlabQuery(NamedTuple):
-    """Slab surface properties at a location."""
-
-    depth: float
-    """Depth of the slab surface in km (positive down), NaN outside the footprint."""
-
-    dip: float
-    """Dip of the slab surface in degrees, NaN outside the footprint."""
-
-    strike: float
-    """Strike of the slab surface in degrees, NaN outside the footprint."""
-
-    seismogenic_zone: SeismogenicZone = DEFAULT_SEISMOGENIC_ZONE
-    """Seismogenic zone of the slab region."""
-
-    @property
-    def present(self) -> bool:
-        """Whether the location is inside a slab footprint."""
-        return bool(np.isfinite(self.depth))
-
-
-class SlabModel:
-    """Slab2 subduction interface geometry.
-
-    The grids of each Slab2 region (Hayes et al. 2018) are interpolated
-    bilinearly. Strike is interpolated as a unit vector to avoid
-    wraparound. The packaged ``nz`` grids contain the Kermadec-Hikurangi
-    ("ker") and Puysegur ("puy") regions, cropped to New Zealand.
-
-    Parameters
-    ----------
-    grids : dict[str, npt.NDArray]
-        Mapping with keys ``<region>_lat``, ``<region>_lon``,
-        ``<region>_depth``, ``<region>_dip`` and ``<region>_strike``
-        for each region.
-    seismogenic_zones : Mapping[str, SeismogenicZone], optional
-        Seismogenic zone of each region; others take
-        `DEFAULT_SEISMOGENIC_ZONE`.
-    """
-
-    def __init__(
-        self,
-        grids: dict[str, npt.NDArray],
-        seismogenic_zones: Mapping[str, SeismogenicZone] = SEISMOGENIC_ZONES,
-    ):
-        """Create a slab model from named grids.
-
-        Parameters
-        ----------
-        grids : dict[str, npt.NDArray]
-            Mapping with keys ``<region>_lat``, ``<region>_lon``,
-            ``<region>_depth``, ``<region>_dip`` and ``<region>_strike``
-            for each region.
-        seismogenic_zones : Mapping[str, SeismogenicZone], optional
-            Seismogenic zone of each region; others take
-            `DEFAULT_SEISMOGENIC_ZONE`.
-        """
-        self._regions = []
-        for region in sorted({key.split("_")[0] for key in grids}):
-            lats = grids[f"{region}_lat"]
-            lons = grids[f"{region}_lon"]
-            depth = grids[f"{region}_depth"]
-            strike = np.radians(grids[f"{region}_strike"])
-            values = np.stack(
-                [depth, grids[f"{region}_dip"], np.sin(strike), np.cos(strike)],
-                axis=-1,
-            )
-            interpolator = sp.interpolate.RegularGridInterpolator(
-                (lats, lons), values, bounds_error=False, fill_value=np.nan
-            )
-            zone = seismogenic_zones.get(region, DEFAULT_SEISMOGENIC_ZONE)
-            self._regions.append((zone, bool(lons[-1] > 180.0), interpolator))
-
-    @classmethod
-    def load(cls, region: str = regions.DEFAULT_REGION) -> SlabModel:
-        """Load the Slab2 grids of a region.
-
-        Parameters
-        ----------
-        region : str, optional
-            The region key (see `source_modelling.regions`), ``"nz"`` by
-            default.
-
-        Returns
-        -------
-        SlabModel
-            The loaded slab model (cached per region), with the
-            seismogenic zones of the region.
-
-        Raises
-        ------
-        ValueError
-            If the region has no Slab2 grids.
-        """
-        return cls._load_region(regions.get_region(region))
-
-    @classmethod
-    @functools.cache
-    def _load_region(cls, region: regions.Region) -> SlabModel:
-        """Load the Slab2 grids of a region (cached per class and region)."""
-        if region.slab_path is None:
-            raise ValueError(f"Region {region.key!r} has no Slab2 grids.")
-        with region.slab_path.open("rb") as handle, np.load(handle) as data:
-            return cls({key: data[key] for key in data}, region.seismogenic_zones)
-
-    def query(self, lat: float, lon: float) -> SlabQuery:
-        """Slab surface depth, dip and strike beneath a location.
-
-        Parameters
-        ----------
-        lat : float
-            Latitude in degrees.
-        lon : float
-            Longitude in degrees (either -180..180 or 0..360).
-
-        Returns
-        -------
-        SlabQuery
-            Slab properties, NaN-valued outside the slab footprints.
-        """
-        for zone, positive_lon, interpolator in self._regions:
-            query_lon = _wrap_longitude(lon, positive_lon)
-            depth, dip, sin_strike, cos_strike = interpolator([lat, query_lon])[0]
-            if np.isfinite(depth):
-                strike = np.degrees(np.arctan2(sin_strike, cos_strike)) % 360.0
-                return SlabQuery(float(depth), float(dip), float(strike), zone)
-        return SlabQuery(float("nan"), float("nan"), float("nan"))
-
-
 class MohoModel:
     """Moho depth, interpolated bilinearly from a grid.
 
-    The packaged ``nz`` grid is the CRUST1.0 depth to Moho (Laske et al.
-    2013), as shipped with CatSep, cropped to 1 degree cell centres from
-    54.5S to 24.5S and 156.5E to 189.5E.
+    The packaged grid is the global CRUST1.0 depth to Moho (Laske et al.
+    2013) at 1 degree cell centres, as shipped with CatSep, wrapped one
+    column across the antimeridian (see ``scripts/build_slab2_moho.py``).
 
     Parameters
     ----------
     lat : npt.NDArray
         Increasing grid latitudes in degrees.
     lon : npt.NDArray
-        Increasing grid longitudes in degrees, in 0..360 (if the last is
-        greater than 180) or -180..180.
+        Increasing grid longitudes in degrees, in 0..360 (if the first is
+        not negative) or -180..180.
     depth : npt.NDArray
         Moho depth in km, shape ``(len(lat), len(lon))``.
     """
@@ -351,47 +216,29 @@ class MohoModel:
         lat : npt.NDArray
             Increasing grid latitudes in degrees.
         lon : npt.NDArray
-            Increasing grid longitudes in degrees, in 0..360 (if the last is
-            greater than 180) or -180..180.
+            Increasing grid longitudes in degrees, in 0..360 (if the first
+            is not negative) or -180..180.
         depth : npt.NDArray
             Moho depth in km, shape ``(len(lat), len(lon))``.
         """
         # Queries are wrapped into the longitude convention of the grid.
-        self._positive_lon = bool(lon[-1] > 180.0)
+        self._positive_lon = bool(lon[0] >= 0.0)
         # Outside the grid there is no Moho above the slab.
         self._interpolator = sp.interpolate.RegularGridInterpolator(
             (lat, lon), depth, bounds_error=False, fill_value=np.inf
         )
 
     @classmethod
-    def load(cls, region: str = regions.DEFAULT_REGION) -> MohoModel:
-        """Load the Moho grid of a region.
-
-        Parameters
-        ----------
-        region : str, optional
-            The region key (see `source_modelling.regions`), ``"nz"`` (the
-            CRUST1.0 grid) by default.
+    @functools.cache
+    def load(cls) -> MohoModel:
+        """Load the packaged global CRUST1.0 Moho grid.
 
         Returns
         -------
         MohoModel
-            The loaded Moho model (cached per region).
-
-        Raises
-        ------
-        ValueError
-            If the region has no Moho grid.
+            The loaded Moho model (cached).
         """
-        return cls._load_region(regions.get_region(region))
-
-    @classmethod
-    @functools.cache
-    def _load_region(cls, region: regions.Region) -> MohoModel:
-        """Load the Moho grid of a region (cached per class and region)."""
-        if region.moho_path is None:
-            raise ValueError(f"Region {region.key!r} has no Moho grid.")
-        with region.moho_path.open("rb") as handle, np.load(handle) as data:
+        with _MOHO_FILE.open("rb") as handle, np.load(handle) as data:
             return cls(data["lat"], data["lon"], data["depth"])
 
     def depth(self, lat: float, lon: float) -> float:
@@ -410,7 +257,7 @@ class MohoModel:
             Moho depth in km, infinite outside the grid.
         """
         return float(
-            self._interpolator([lat, _wrap_longitude(lon, self._positive_lon)])[0]
+            self._interpolator([lat, wrap_longitude(lon, self._positive_lon)])[0]
         )
 
 
@@ -735,9 +582,8 @@ class CMTClassifier:
             Faults to index.
         region : str, optional
             The region key (see `source_modelling.regions`) of the nodal
-            plane model and the slab and Moho grids, ``"nz"`` by default.
-            A region without Slab2 grids has no subduction zone, and one
-            without a Moho grid has no Moho.
+            plane model, ``"nz"`` by default. The slab and Moho grids are
+            global.
 
         Returns
         -------
@@ -751,18 +597,16 @@ class CMTClassifier:
             raise ValueError("Packaged nodal plane model does not match the features.")
         return cls(
             FaultSegmentIndex(faults),
-            SlabModel({})
-            if region_data.slab_file is None
-            else SlabModel.load(region_data.key),
+            SlabModel.load(),
             np.asarray(model["weights"], dtype=float),
             model["temperature"]["scale"],
             model["temperature"]["depth_rate"],
-            None if region_data.moho_file is None else MohoModel.load(region_data.key),
+            MohoModel.load(),
         )
 
     @classmethod
     def load(cls, region: str = regions.DEFAULT_REGION) -> CMTClassifier:
-        """Load the classifier with the fault model, slab and Moho grids and model of a region.
+        """Load the classifier with the fault model and nodal plane model of a region.
 
         Parameters
         ----------
@@ -901,7 +745,7 @@ class CMTClassifier:
             Score of each tectonic type.
         """
         lat, lon, depth = _parse_centroid(centroid)
-        slab = self.slab_model.query(lat, lon)
+        slab = self.slab_model.query(lat, lon, depth)
         # Both planes describe the same mechanism; using both keeps the
         # result symmetric when catalogue rounding makes them disagree.
         planes = [p for p in (nodal_plane_1, nodal_plane_2) if p is not None]

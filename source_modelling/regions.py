@@ -1,10 +1,12 @@
 """Region data for the community fault model and focal mechanism code.
 
 A region is a set of data files for one place (usually a country): a
-community fault model, a nodal plane model and, optionally, Slab2 grids and
-a Moho grid. Each loader in `source_modelling.community_fault_model` and
-`source_modelling.focal_mechanism` takes a region key and uses ``"nz"`` (New
-Zealand) by default.
+community fault model and a nodal plane model. Each loader in
+`source_modelling.community_fault_model` and
+`source_modelling.focal_mechanism` that reads them takes a region key and
+uses ``"nz"`` (New Zealand) by default. The slab geometry
+(`source_modelling.slab2`) and the Moho are global, so they have no
+region.
 
 Region keys are short lowercase strings. They use the same names as the
 region keys of the ``region_geo`` package (for example ``"nz"``), so that
@@ -23,8 +25,6 @@ place, register a `Region` whose files are absolute paths with
 ...         key="xx",
 ...         name="Somewhere",
 ...         fault_model_file=Path("/data/xx/fault_model.geojson"),
-...         slab_file=Path("/data/xx/slab2.npz"),
-...         seismogenic_zones={"abc": regions.SeismogenicZone(40.0, 90.0)},
 ...     )
 ... )
 >>> classifier = focal_mechanism.CMTClassifier.load("xx")
@@ -34,12 +34,10 @@ The nodal plane model of the ``nz`` region was fitted to New Zealand data
 these weights.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import NamedTuple
 
 import pyproj
 
@@ -47,16 +45,6 @@ import source_modelling
 
 DEFAULT_REGION = "nz"
 """str: The key of the default region (New Zealand)."""
-
-
-class SeismogenicZone(NamedTuple):
-    """Seismogenic zone of a Slab2 region."""
-
-    depth: float
-    """Depth in km of the deep limit of the seismogenic zone."""
-
-    rake: float
-    """Typical rake of interface slip in degrees."""
 
 
 def _data_path(file: str | Path) -> Path | Traversable:
@@ -85,7 +73,7 @@ class Region:
     """The data files of a region.
 
     A relative file is looked up in the ``data`` directory of this package
-    (for example ``"nz/slab2_nz.npz"``), and an absolute path is used as
+    (for example ``"nz/NZ_CFM_v1_0.geojson"``), and an absolute path is used as
     given, so a region registered with `register_region` can keep its files
     anywhere on disk.
 
@@ -107,16 +95,6 @@ class Region:
     nodal_plane_model_file : str | Path, optional
         JSON nodal plane model (weights and depth temperature). The default
         is the model of the ``nz`` region, fitted to New Zealand data.
-    slab_file : str | Path | None, optional
-        NPZ Slab2 grids (see `source_modelling.focal_mechanism.SlabModel`),
-        None for a region without subduction zones.
-    moho_file : str | Path | None, optional
-        NPZ Moho grid with arrays ``lat``, ``lon`` and ``depth`` (see
-        `source_modelling.focal_mechanism.MohoModel`), None for no Moho.
-    seismogenic_zones : Mapping[str, SeismogenicZone], optional
-        Seismogenic zone of each Slab2 zone in ``slab_file``. Slab2 zones
-        without one take
-        `source_modelling.focal_mechanism.DEFAULT_SEISMOGENIC_ZONE`.
     """
 
     key: str
@@ -134,15 +112,6 @@ class Region:
     nodal_plane_model_file: str | Path = "nz/nodal_plane_model.json"
     """JSON nodal plane model; the default was fitted to New Zealand data."""
 
-    slab_file: str | Path | None = None
-    """NPZ Slab2 grids, None for no subduction zones."""
-
-    moho_file: str | Path | None = None
-    """NPZ Moho grid, None for no Moho."""
-
-    seismogenic_zones: Mapping[str, SeismogenicZone] = field(default_factory=dict)
-    """Seismogenic zone of each Slab2 zone in the slab file."""
-
     @property
     def fault_model_path(self) -> Path | Traversable:
         """Path | Traversable: The community fault model file."""
@@ -153,16 +122,6 @@ class Region:
         """Path | Traversable: The nodal plane model file."""
         return _data_path(self.nodal_plane_model_file)
 
-    @property
-    def slab_path(self) -> Path | Traversable | None:
-        """Path | Traversable | None: The Slab2 grid file, None if the region has none."""
-        return None if self.slab_file is None else _data_path(self.slab_file)
-
-    @property
-    def moho_path(self) -> Path | Traversable | None:
-        """Path | Traversable | None: The Moho grid file, None if the region has none."""
-        return None if self.moho_file is None else _data_path(self.moho_file)
-
 
 REGIONS: dict[str, Region] = {
     "nz": Region(
@@ -170,14 +129,6 @@ REGIONS: dict[str, Region] = {
         name="New Zealand",
         fault_model_file="nz/NZ_CFM_v1_0.geojson",
         nodal_plane_model_file="nz/nodal_plane_model.json",
-        slab_file="nz/slab2_nz.npz",
-        moho_file="nz/crust1_moho_nz.npz",
-        # Hayes et al. (2018). Puysegur has no published rake, so it takes
-        # CatSep's default.
-        seismogenic_zones={
-            "ker": SeismogenicZone(47.0, 93.0),
-            "puy": SeismogenicZone(30.0, 90.0),
-        },
     ),
 }
 """dict[str, Region]: The known regions by key, built-in and registered."""
@@ -210,13 +161,8 @@ def register_region(region: Region, replace: bool = False) -> None:
         raise ValueError(
             f"Region {region.key!r} already exists. Pass replace=True to replace it."
         )
-    for path in (
-        region.fault_model_path,
-        region.nodal_plane_model_path,
-        region.slab_path,
-        region.moho_path,
-    ):
-        if path is not None and not path.is_file():
+    for path in (region.fault_model_path, region.nodal_plane_model_path):
+        if not path.is_file():
             raise FileNotFoundError(f"Region {region.key!r}: no file {path}.")
     REGIONS[region.key] = region
 

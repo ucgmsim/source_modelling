@@ -14,14 +14,8 @@ def test_nz_region_files_exist():
     region = regions.get_region()
     assert region is regions.get_region("nz") is regions.get_region("NZ")
     assert region.key == regions.DEFAULT_REGION == "nz"
-    for path in (
-        region.fault_model_path,
-        region.nodal_plane_model_path,
-        region.slab_path,
-        region.moho_path,
-    ):
-        assert path is not None and path.is_file()
-    assert set(region.seismogenic_zones) == {"ker", "puy"}
+    assert region.fault_model_path.is_file()
+    assert region.nodal_plane_model_path.is_file()
     assert regions.list_regions() == ["nz"]
 
 
@@ -30,14 +24,11 @@ def test_unknown_region():
         regions.get_region("xx")
 
 
-def test_region_without_optional_files(tmp_path: Path):
+def test_region_defaults(tmp_path: Path):
     fault_model = tmp_path / "faults.geojson"
     fault_model.write_text("{}")
     region = regions.Region(key="xx", name="Somewhere", fault_model_file=fault_model)
     assert region.fault_model_path == fault_model
-    assert region.slab_path is None
-    assert region.moho_path is None
-    assert region.seismogenic_zones == {}
     # Without its own fit a region uses the New Zealand nodal plane model.
     assert region.nodal_plane_model_path == regions.get_region().nodal_plane_model_path
 
@@ -73,8 +64,8 @@ def test_register_region_rejects_missing_file(tmp_path: Path):
         key="xx",
         name="Somewhere",
         fault_model_file=fault_model,
-        moho_file=tmp_path / "missing.npz",
+        nodal_plane_model_file=tmp_path / "missing.json",
     )
-    with pytest.raises(FileNotFoundError, match="missing.npz"):
+    with pytest.raises(FileNotFoundError, match="missing.json"):
         regions.register_region(region)
     assert "xx" not in regions.list_regions()
