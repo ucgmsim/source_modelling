@@ -164,6 +164,9 @@ cache-keys = [
 
 [tool.deptry]
 optional_dependencies_dev_groups = ["test", "types"]
+# scripts/evaluate_fault_model_transfer.py reuses the fitting code of its
+# sibling scripts/train_cmt_classifiers.py.
+known_first_party = ["train_cmt_classifiers"]
 
 [tool.deptry.per_rule_ignores]
 # scikit-learn is only needed to (re)train the CMT classifiers in scripts/,
