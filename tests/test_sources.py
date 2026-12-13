@@ -270,6 +270,27 @@ def test_point_rjb(
         )
 
 
+def test_point_distances_vectorised():
+    point = sources.Point.from_lat_lon_depth(
+        np.array([-43.5, 172.6, 5000.0]),
+        length_m=100,
+        width_m=100,
+        strike=0,
+        dip=90,
+        dip_dir=0,
+    )
+    sites = np.array([[-43.5, 172.6, 0.0], [-43.6, 172.6, 0.0], [-43.7, 172.6, 0.0]])
+    rrup = point.rrup_distance(sites)
+    rjb = point.rjb_distance(sites)
+    assert isinstance(rrup, np.ndarray) and rrup.shape == (3,)
+    assert isinstance(rjb, np.ndarray) and rjb.shape == (3,)
+    np.testing.assert_allclose(rrup, [point.rrup_distance(site) for site in sites])
+    np.testing.assert_allclose(rjb, [point.rjb_distance(site) for site in sites])
+    assert rrup[0] == pytest.approx(5000)
+    assert isinstance(point.rrup_distance(sites[:1]), float)
+    assert isinstance(point.rjb_distance(sites[:1]), float)
+
+
 @given(
     length=st.floats(0.1, 1000),
     width=st.floats(0.1, 1000),

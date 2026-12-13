@@ -286,41 +286,51 @@ class Point:
             return np.array([1 / 2, 1 / 2])  # Point is in the centre of the small patch
         raise ValueError("Given global coordinates out of bounds for point source.")
 
-    def rrup_distance(self, point: np.ndarray) -> float:
+    def rrup_distance(self, points: np.ndarray) -> np.ndarray | float:
         """Compute RRup Distance between a fault and a point.
 
         Parameters
         ----------
-        point : np.ndarray
-            The point to compute distance to (in lat, lon, depth format)
-
+        points : np.ndarray
+            The points to compute distance to.
+            Shape [N, 3] where N is the number of points
+                and each point is in (lat, lon, depth) format.
 
         Returns
         -------
-        float
-            The rrup distance (in metres) between the point and the fault geometry.
+        np.ndarray or float
+            The rrup distances (in metres) between the points and the
+            fault geometry. A float if only one point is given.
         """
-        return float(
-            np.linalg.norm(wgs_depth_to_projected(point, self.crs) - self.bounds)
-        )
+        points_projected = wgs_depth_to_projected(np.atleast_2d(points), self.crs)
+        rrup = np.linalg.norm(points_projected - self.bounds, axis=1)
+        if rrup.shape[0] == 1:
+            return float(rrup[0])
+        return rrup
 
-    def rjb_distance(self, point: np.ndarray) -> float:
-        """Return the closest projected distance between the fault and the point.
+    def rjb_distance(self, points: np.ndarray) -> np.ndarray | float:
+        """Return the closest projected distance between the fault and the points.
 
         Parameters
         ----------
-        point : np.ndarray
-            The point to compute distance to.
-
+        points : np.ndarray
+            The points to compute distance to.
+            Shape [N, 3] where N is the number of points
+                and each point is in (lat, lon, depth) format.
 
         Returns
         -------
-        float
-            The Rjb distance (in metres) to the point.
+        np.ndarray or float
+            The Rjb distances (in metres) to the points. A float if
+            only one point is given.
         """
-        return self.geometry.distance(
-            shapely.Point(wgs_depth_to_projected(point, self.crs))
+        points_projected = wgs_depth_to_projected(np.atleast_2d(points), self.crs)
+        rjb = np.atleast_1d(
+            shapely.distance(self.geometry, shapely.points(points_projected))
         )
+        if rjb.shape[0] == 1:
+            return float(rjb[0])
+        return rjb
 
 
 @dataclasses.dataclass
