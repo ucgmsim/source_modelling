@@ -31,7 +31,7 @@ global. The fault model and the nodal plane weights belong to a region (see
 (``"nz"``) by default. The ``"global"`` region scores the planes against
 the GEM Global Active Faults Database (`source_modelling.active_faults`)
 with weights fitted to it; it is less accurate than a regional CFM (about
-0.76 against 0.87 for New Zealand events in grouped cross-validation).
+0.77 against 0.87 for New Zealand events in grouped cross-validation).
 
 Examples
 --------

@@ -8,9 +8,11 @@ other tectonic settings. This script compares
 
 1. NZ labelled events (``tests/data/nodal_plane_labels.csv``) scored against
    the NZ CFM and against the GAF-DB, with the packaged NZ weights;
-2. global events from SRCMOD finite-fault models, whose fault plane is
-   known, scored against the GAF-DB, with the NZ weights and with weights
-   refitted to them by grouped cross-validation;
+2. global earthquakes from SRCMOD finite-fault models, scored against the
+   GAF-DB, with the NZ weights and with weights refitted to them by grouped
+   cross-validation. The nodal planes come from the summed slip of each
+   model, and the fault plane is the one closer to the rupture geometry
+   (see `read_model` and `read_srcmod`);
 3. the weights fitted to each data set (bootstrap intervals), and a pooled
    model with shared weights against one with separate weights per data
    set.
@@ -30,11 +32,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyproj
 import scipy as sp
 
 from source_modelling import active_faults
 from source_modelling import focal_mechanism as fm
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
+from source_modelling.fsp import FSPFile, Segment
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_cmt_classifiers as train
@@ -44,84 +48,216 @@ NZ_BOX = (-48.0, -33.0, 165.0, 180.0)
 """SRCMOD events in this (lat, lat, lon, lon) box are New Zealand events."""
 
 AGREEMENT_DEGREES = 30.0
-"""Models of one event agree on the fault plane if their normals are within this angle."""
+"""Models of one earthquake agree on the fault plane if their normals are within this angle."""
+
+GEOMETRY_DEGREES = 30.0
+"""A model is one plane if its summed-slip fault plane is within this angle of its rupture geometry."""
+
+MAX_CLVD = 0.2
+"""A model is one plane if the summed-slip moment tensor has at most this CLVD fraction."""
+
+SAME_EARTHQUAKE_KM = 50.0
+SAME_EARTHQUAKE_MW = 0.4
+SAME_EARTHQUAKE_DAYS = 1
+"""Two models are of one earthquake if their hypocentres, magnitudes and dates are this close."""
 
 BOOTSTRAP = 2000
 
 
-def auxiliary_plane(plane: NodalPlane) -> NodalPlane:
-    """The other nodal plane of a double couple.
-
-    Its normal is the slip vector of the plane and its slip is the plane's
-    normal, both flipped if needed so that the normal points up.
-    """
-    normal = fm._plane_normal(plane.strike, plane.dip)
-    slip = fm._slip_vector(plane.strike, plane.dip, plane.rake)
-    if slip[2] > 0:  # (north, east, down): an upward normal has z <= 0.
+def _plane(normal: np.ndarray, slip: np.ndarray) -> NodalPlane:
+    """The nodal plane with a normal and slip vector in (north, east, down)."""
+    if normal[2] > 0:  # An upward normal has z <= 0; flip both to keep the mechanism.
         normal, slip = -normal, -slip
-    dip = float(np.degrees(np.arccos(np.clip(-slip[2], -1.0, 1.0))))
-    strike = float(np.degrees(np.arctan2(-slip[0], slip[1])) % 360.0)
+    dip = float(np.degrees(np.arccos(np.clip(-normal[2], -1.0, 1.0))))
+    strike = float(np.degrees(np.arctan2(-normal[0], normal[1])) % 360.0)
     along_strike = fm._slip_vector(strike, dip, 0.0)
     up_dip = fm._slip_vector(strike, dip, 90.0)
-    rake = float(np.degrees(np.arctan2(normal @ up_dip, normal @ along_strike)))
+    rake = float(np.degrees(np.arctan2(slip @ up_dip, slip @ along_strike)))
     return NodalPlane(strike, dip, rake)
 
 
-def read_srcmod(fsp_dir: Path) -> pd.DataFrame:
-    """One labelled event per SRCMOD event whose models agree on the fault plane."""
-    number = r"(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)"
-    rows = []
-    for path in sorted(fsp_dir.glob("*.fsp")):
-        header = path.read_text(errors="replace")[:3000]
-        tag = re.search(r"EventTAG:\s*(\S+)", header)
-        location = re.search(
-            rf"LAT\s*=\s*{number}\s+LON\s*=\s*{number}\s+DEP\s*=\s*{number}", header
-        )
-        mechanism = re.search(
-            rf"STRK\s*=\s*{number}\s+DIP\s*=\s*{number}\s+RAKE\s*=\s*{number}", header
-        )
-        if not (tag and location and mechanism):
-            continue
-        lat, lon, depth = map(float, location.groups())
-        strike, dip, rake = map(float, mechanism.groups())
-        if not (0 < dip <= 90):
-            continue
-        rows.append(
-            {
-                "event": tag.group(1)[:13],
-                "model": tag.group(1),
-                "lat": lat,
-                "lon": lon,
-                "depth": depth,
-                "strike": strike % 360.0,
-                "dip": dip,
-                "rake": rake,
-            }
-        )
-    models = pd.DataFrame(rows)
+def _normal_angle(a: np.ndarray, b: np.ndarray) -> float:
+    """Angle in degrees between two plane normals, ignoring their sign."""
+    return float(np.degrees(np.arccos(np.clip(abs(a @ b), 0.0, 1.0))))
 
-    events = []
-    for event, group in models.groupby("event"):
-        first = group.iloc[0]
-        normals = np.array(
-            [fm._plane_normal(s, d) for s, d in group[["strike", "dip"]].to_numpy()]
+
+def _dates(text: str) -> list[pd.Timestamp]:
+    """An FSP event date read as month/day and as day/month (headers use both)."""
+    first, second, year = (int(part) for part in text.split("/"))
+    dates = []
+    for month, day in ((first, second), (second, first)):
+        try:
+            dates.append(pd.Timestamp(year=year, month=month, day=day))
+        except ValueError:
+            pass
+    return dates
+
+
+def read_model(path: Path) -> dict[str, Any]:
+    """Summarise one SRCMOD model: its summed-slip nodal planes and rupture geometry.
+
+    Each subfault contributes the moment tensor of its slip (times its area,
+    with uniform rigidity) on its segment's strike and dip with its own rake
+    (the header rake if the model has none). The best double couple of the
+    sum gives both nodal planes. The fault plane is the one closer to the
+    rupture geometry, the moment-weighted mean normal of the subfaults.
+    """
+    model = FSPFile.read_from_file(path)
+    header = path.read_text(errors="replace")[:600]
+    date = re.search(r"Event\s*:.*?(\d{1,2}/\d{1,2}/\d{4})", header)
+    data = model.data
+    segments = model.segments or [Segment()]
+    strike = np.array(
+        [s.strike if s.strike is not None else model.strike for s in segments]
+    )
+    dip = np.array([s.dip if s.dip is not None else model.dip for s in segments])
+    area = np.array(
+        [(s.dx or model.dx or 1.0) * (s.dz or model.dz or 1.0) for s in segments]
+    )
+    segment = np.clip(
+        data["segment"].to_numpy(int) if "segment" in data else 0, 0, len(segments) - 1
+    )
+    segment = np.broadcast_to(segment, len(data))
+    slip = data["slip"].to_numpy(float).clip(min=0.0)
+    rake = (
+        data["rake"].to_numpy(float)
+        if "rake" in data
+        else np.full(len(data), model.rake)
+    )
+    rake = np.where(np.isfinite(rake), rake, model.rake)
+    moment = slip * area[segment]
+
+    reference = fm._plane_normal(model.strike, model.dip)
+    tensor = np.zeros((3, 3))
+    geometry = np.zeros(3)
+    for index in range(len(data)):
+        normal = fm._plane_normal(strike[segment[index]], dip[segment[index]])
+        slip_vector = fm._slip_vector(
+            strike[segment[index]], dip[segment[index]], rake[index]
         )
-        angles = np.degrees(np.arccos(np.clip(np.abs(normals @ normals[0]), 0, 1)))
-        if np.any(angles > AGREEMENT_DEGREES):
+        tensor += moment[index] * (
+            np.outer(normal, slip_vector) + np.outer(slip_vector, normal)
+        )
+        geometry += moment[index] * np.sign(normal @ reference or 1.0) * normal
+    geometry /= np.linalg.norm(geometry)
+    eigenvalues, eigenvectors = np.linalg.eigh(tensor)
+    t_axis, p_axis = eigenvectors[:, 2], eigenvectors[:, 0]
+    plane_a = _plane((t_axis + p_axis) / np.sqrt(2), (t_axis - p_axis) / np.sqrt(2))
+    plane_b = _plane((t_axis - p_axis) / np.sqrt(2), (t_axis + p_axis) / np.sqrt(2))
+    angles = [
+        _normal_angle(geometry, fm._plane_normal(p.strike, p.dip))
+        for p in (plane_a, plane_b)
+    ]
+    fault, auxiliary = (
+        (plane_a, plane_b) if angles[0] <= angles[1] else (plane_b, plane_a)
+    )
+    return {
+        "model": path.stem,
+        "dates": _dates(date.group(1)) if date else [],
+        "magnitude": model.magnitude,
+        "lat": model.latitude,
+        "lon": model.longitude,
+        "depth": max(model.depth, 0.5),
+        "fault": fault,
+        "auxiliary": auxiliary,
+        "geometry_angle": min(angles),
+        "clvd": float(-eigenvalues[1] / max(abs(eigenvalues[0]), abs(eigenvalues[2]))),
+        "header_kagan": fm.kagan_angle(
+            NodalPlane(model.strike, model.dip, model.rake), fault
+        ),
+    }
+
+
+def _same_earthquake(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two models are of the same earthquake, whatever their SRCMOD names."""
+    days = min((abs((x - y).days) for x in a["dates"] for y in b["dates"]), default=0)
+    if days > SAME_EARTHQUAKE_DAYS:
+        return False
+    distance_km = (
+        pyproj.Geod(ellps="WGS84").inv(a["lon"], a["lat"], b["lon"], b["lat"])[2]
+        / 1000.0
+    )
+    return (
+        distance_km <= SAME_EARTHQUAKE_KM
+        and abs(a["magnitude"] - b["magnitude"]) <= SAME_EARTHQUAKE_MW
+    )
+
+
+def read_srcmod(fsp_dir: Path) -> pd.DataFrame:
+    """One labelled earthquake per SRCMOD earthquake whose models are one plane and agree.
+
+    Models are grouped into earthquakes by date, hypocentre and magnitude,
+    not by tag: the two-digit number in SRCMOD tags sometimes numbers other
+    models of one earthquake and sometimes other earthquakes, and one
+    earthquake can have several names (Tohoku and Honshu 2011). Models that
+    are not one plane (`GEOMETRY_DEGREES`, `MAX_CLVD`) are dropped. An
+    earthquake is dropped if none of its models is left or if those left
+    disagree on the fault plane (`AGREEMENT_DEGREES`). The model closest to
+    the others (the medoid by fault plane normal) represents the
+    earthquake.
+    """
+    models = [read_model(path) for path in sorted(fsp_dir.glob("*.fsp"))]
+    # Union-find over models of the same earthquake.
+    parent = list(range(len(models)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, a in enumerate(models):
+        for j in range(i):
+            b = models[j]
+            if _same_earthquake(a, b):
+                parent[root(i)] = root(j)
+    earthquakes: dict[int, list[dict[str, Any]]] = {}
+    for i, model in enumerate(models):
+        earthquakes.setdefault(root(i), []).append(model)
+
+    events, dropped = [], {"not one plane": [], "models disagree": []}
+    dropped_models = 0
+    for group in earthquakes.values():
+        label = group[0]["model"][:13]
+        one_plane = [
+            m
+            for m in group
+            if m["geometry_angle"] <= GEOMETRY_DEGREES and abs(m["clvd"]) <= MAX_CLVD
+        ]
+        dropped_models += len(group) - len(one_plane)
+        if not one_plane:
+            dropped["not one plane"].append(label)
             continue
-        fault = NodalPlane(first.strike, first.dip, first.rake)
-        auxiliary = auxiliary_plane(fault)
+        group = one_plane
+        normals = np.array(
+            [fm._plane_normal(m["fault"].strike, m["fault"].dip) for m in group]
+        )
+        angles = np.degrees(np.arccos(np.clip(np.abs(normals @ normals.T), 0, 1)))
+        if np.any(angles > AGREEMENT_DEGREES):
+            dropped["models disagree"].append(label)
+            continue
+        medoid = group[int(np.argmin(angles.sum(axis=1)))]
         events.append(
             {
-                "event": event,
+                "event": medoid["model"],
                 "models": len(group),
-                "lat": first.lat,
-                "lon": first.lon,
-                "depth": max(first.depth, 0.5),
-                "fault": fault,
-                "auxiliary": auxiliary,
+                "magnitude": medoid["magnitude"],
+                "lat": medoid["lat"],
+                "lon": medoid["lon"],
+                "depth": medoid["depth"],
+                "fault": medoid["fault"],
+                "auxiliary": medoid["auxiliary"],
+                "header_kagan": medoid["header_kagan"],
             }
         )
+    print(
+        f"SRCMOD: {len(models)} models of {len(earthquakes)} earthquakes;"
+        f" dropped {dropped_models} models that are not one plane,"
+        f" {len(dropped['not one plane'])} earthquakes with none left"
+        f" ({', '.join(sorted(dropped['not one plane']))}) and"
+        f" {len(dropped['models disagree'])} whose models disagree"
+        f" ({', '.join(sorted(dropped['models disagree']))})"
+    )
     return pd.DataFrame(events)
 
 
@@ -244,8 +380,10 @@ def main() -> None:
     in_nz = srcmod.lat.between(*NZ_BOX[:2]) & srcmod.lon.between(*NZ_BOX[2:])
     world = srcmod[~in_nz].reset_index(drop=True)
     print(
-        f"SRCMOD: {len(srcmod)} events whose models agree"
-        f" ({in_nz.sum()} in New Zealand, {len(world)} elsewhere)"
+        f"SRCMOD: {len(srcmod)} labelled earthquakes"
+        f" ({in_nz.sum()} in New Zealand, {len(world)} elsewhere);"
+        f" header mechanism vs summed slip, Kagan angle: median"
+        f" {srcmod.header_kagan.median():.1f}, max {srcmod.header_kagan.max():.1f} degrees"
     )
 
     data = {
