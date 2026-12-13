@@ -416,27 +416,26 @@ KM_PER_DEGREE = focal_mechanism.EARTH_RADIUS_KM * np.pi / 180.0
         # A segment across the antimeridian, queried in either convention.
         ([(179.5, 0.0), (-179.5, 0.0)], 0.5, 180.0, 0.5),
         ([(179.5, 0.0), (-179.5, 0.0)], 0.5, -180.0, 0.5),
-        # A meridian segment, beside it at 60 degrees north (shorter degrees of longitude).
-        ([(10.0, 59.0), (10.0, 61.0)], 60.0, 11.0, None),
+        # A meridian segment, beside it at 60 degrees north: the cross-track
+        # distance from a meridian 1 degree of longitude away.
+        (
+            [(10.0, 59.0), (10.0, 61.0)],
+            60.0,
+            11.0,
+            np.degrees(np.arcsin(np.cos(np.radians(60.0)) * np.sin(np.radians(1.0)))),
+        ),
     ],
 )
 def test_great_circle_segment_distances(
     coords: list[tuple[float, float]],
     lat: float,
     lon: float,
-    expected_degrees: float | None,
+    expected_degrees: float,
 ):
     index = focal_mechanism.FaultSegmentIndex([_active_fault(coords)])
     assert index.crs.is_geographic
     distance = index._distances(lat, lon, 1)[0]
-    if expected_degrees is None:
-        # The cross-track distance at 60N from a meridian 1 degree away.
-        expected = np.degrees(
-            np.arcsin(np.cos(np.radians(60.0)) * np.sin(np.radians(1.0)))
-        )
-        assert distance == pytest.approx(expected * KM_PER_DEGREE, rel=1e-6)
-    else:
-        assert distance == pytest.approx(expected_degrees * KM_PER_DEGREE, abs=1e-6)
+    assert distance == pytest.approx(expected_degrees * KM_PER_DEGREE, abs=1e-6)
 
 
 def test_geographic_prefilter_is_exact():
@@ -522,3 +521,13 @@ def test_global_classifier():
     assert classifier.most_likely_nodal_plane(centroid, auxiliary, fault) == fault
     with pytest.raises(ValueError, match="not a community fault model"):
         community_fault_model.get_community_fault_model("global")
+
+
+def test_misfit_difference_is_the_difference_of_plane_misfits():
+    index = focal_mechanism.CMTClassifier.load().segments
+    lat, lon, depth = CENTROID
+    np.testing.assert_array_equal(
+        index.misfit_difference(lat, lon, depth, PLANE_1, PLANE_2),
+        index.plane_misfits(lat, lon, depth, PLANE_1)
+        - index.plane_misfits(lat, lon, depth, PLANE_2),
+    )

@@ -35,7 +35,7 @@ import pandas as pd
 import pyproj
 import scipy as sp
 
-from source_modelling import active_faults
+from source_modelling import active_faults, regions
 from source_modelling import focal_mechanism as fm
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
 from source_modelling.fsp import FSPFile, Segment
@@ -197,23 +197,12 @@ def read_srcmod(fsp_dir: Path) -> pd.DataFrame:
     earthquake.
     """
     models = [read_model(path) for path in sorted(fsp_dir.glob("*.fsp"))]
-    # Union-find over models of the same earthquake.
-    parent = list(range(len(models)))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i, a in enumerate(models):
-        for j in range(i):
-            b = models[j]
-            if _same_earthquake(a, b):
-                parent[root(i)] = root(j)
+    # Earthquakes are the connected components of "same earthquake".
+    same = np.array([[_same_earthquake(a, b) for b in models] for a in models])
+    _, labels = sp.sparse.csgraph.connected_components(same, directed=False)
     earthquakes: dict[int, list[dict[str, Any]]] = {}
-    for i, model in enumerate(models):
-        earthquakes.setdefault(root(i), []).append(model)
+    for label, model in zip(labels.tolist(), models, strict=True):
+        earthquakes.setdefault(label, []).append(model)
 
     events, dropped = [], {"not one plane": [], "models disagree": []}
     dropped_models = 0
@@ -265,8 +254,7 @@ def differences(segments: fm.FaultSegmentIndex, events: pd.DataFrame) -> np.ndar
     """Fault plane minus auxiliary plane misfits, one row per event."""
     return np.array(
         [
-            segments.plane_misfits(lat, lon, depth, fault)
-            - segments.plane_misfits(lat, lon, depth, auxiliary)
+            segments.misfit_difference(lat, lon, depth, fault, auxiliary)
             for lat, lon, depth, fault, auxiliary in zip(
                 events.lat.to_numpy(float).tolist(),
                 events.lon.to_numpy(float).tolist(),
@@ -279,11 +267,11 @@ def differences(segments: fm.FaultSegmentIndex, events: pd.DataFrame) -> np.ndar
     )
 
 
-def spatial_groups(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-    """1 degree cells, so that a sequence never straddles a split."""
+def spatial_groups(events: pd.DataFrame) -> np.ndarray:
+    """1 degree cells of the events, so that a sequence never straddles a split."""
     return np.char.add(
-        np.round(lat).astype(int).astype(str),
-        np.char.add("_", np.round(lon).astype(int).astype(str)),
+        np.round(events.lat.to_numpy()).astype(int).astype(str),
+        np.char.add("_", np.round(events.lon.to_numpy()).astype(int).astype(str)),
     )
 
 
@@ -348,7 +336,7 @@ def main() -> None:
     args = parser.parse_args()
     rng = np.random.default_rng(0)
 
-    with (REPO / "source_modelling/data/nz/nodal_plane_model.json").open() as handle:
+    with regions.get_region("nz").nodal_plane_model_path.open() as handle:
         model = json.load(handle)
     weights = np.asarray(model["weights"])
     scale, depth_rate = (
@@ -405,7 +393,7 @@ def main() -> None:
 
     print("\n2. Weights refitted by grouped 5-fold CV on each data set (10 repeats):")
     for name, (events, diffs) in data.items():
-        groups = spatial_groups(events.lat.to_numpy(), events.lon.to_numpy())
+        groups = spatial_groups(events)
         cv_log_odds = train._cross_validate(diffs, groups)
         row = summarise(f"{name}, CV", cv_log_odds.mean(axis=0))
         row["cv_accuracy_by_repeat_sd"] = float(
@@ -437,7 +425,7 @@ def main() -> None:
             )
         ]
     )
-    groups = spatial_groups(events.lat.to_numpy(), events.lon.to_numpy())
+    groups = spatial_groups(events)
     results["dip_only_baseline"] = summarise(
         "SRCMOD, dip difference only, CV",
         train._cross_validate(dip_only, groups).mean(axis=0),
@@ -471,10 +459,10 @@ def main() -> None:
     is_world = np.r_[np.zeros(len(nz_diffs)), np.ones(len(world_diffs))][:, None]
     separate = np.hstack([pooled * (1 - is_world), pooled * is_world])
     groups = np.r_[
-        spatial_groups(nz_events.lat.to_numpy(), nz_events.lon.to_numpy()),
+        spatial_groups(nz_events),
         np.char.add(
             "w",
-            spatial_groups(world_events.lat.to_numpy(), world_events.lon.to_numpy()),
+            spatial_groups(world_events),
         ),
     ]
     shared_loss = per_event_loss(train._cross_validate(pooled, groups)).mean(axis=0)
@@ -503,7 +491,7 @@ def main() -> None:
         [data["NZ events, GAF-DB"][1], data["SRCMOD events (not NZ), GAF-DB"][1]]
     )
     is_nz = np.r_[np.ones(len(nz)), np.zeros(len(world))].astype(bool)
-    gem_groups = spatial_groups(gem_events.lat.to_numpy(), gem_events.lon.to_numpy())
+    gem_groups = spatial_groups(gem_events)
     gem_cv = train._cross_validate(gem_diffs, gem_groups)
     depth = gem_events.depth.to_numpy(float)
     global_scale, global_rate = train._fit_temperature(

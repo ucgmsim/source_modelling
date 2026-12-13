@@ -466,16 +466,78 @@ class FaultSegmentIndex:
             Misfits in `NODAL_PLANE_FEATURE_NAMES` order. Smaller values mean
             a better match.
         """
+        return self._plane_misfits(self._neighbours(lat, lon), lat, lon, depth, plane)
+
+    def misfit_difference(
+        self,
+        lat: float,
+        lon: float,
+        depth: float,
+        plane_1: NodalPlane,
+        plane_2: NodalPlane,
+    ) -> npt.NDArray[np.float64]:
+        """Misfits of one nodal plane minus those of the other.
+
+        Equal to ``plane_misfits(..., plane_1) - plane_misfits(..., plane_2)``,
+        with one search for the faults nearest the centroid.
+
+        Parameters
+        ----------
+        lat : float
+            Centroid latitude in degrees.
+        lon : float
+            Centroid longitude in degrees.
+        depth : float
+            Centroid depth in km.
+        plane_1 : NodalPlane
+            The first nodal plane.
+        plane_2 : NodalPlane
+            The second nodal plane.
+
+        Returns
+        -------
+        npt.NDArray[np.float64]
+            Misfit differences in `NODAL_PLANE_FEATURE_NAMES` order.
+        """
+        neighbours = self._neighbours(lat, lon)
+        return self._plane_misfits(
+            neighbours, lat, lon, depth, plane_1
+        ) - self._plane_misfits(neighbours, lat, lon, depth, plane_2)
+
+    def _neighbours(
+        self, lat: float, lon: float
+    ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]]:
+        """The `FAULT_NEIGHBOURS` segments nearest a point and their weights."""
         distances = self._distances(lat, lon, FAULT_NEIGHBOURS)
         nearest = np.argsort(distances)[:FAULT_NEIGHBOURS]
         weights = 1.0 / (distances[nearest] + 2.0)
-        weights /= weights.sum()
+        return nearest, weights / weights.sum()
 
-        unoriented = _angular_difference(self.strike, plane.strike, 180.0)
+    def _strike_misfits(
+        self, segments: npt.NDArray[np.intp], plane: NodalPlane
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Unoriented and oriented strike misfits of a plane against some segments."""
+        strike = self.strike[segments]
+        unoriented = _angular_difference(strike, plane.strike, 180.0)
         # Faults with unknown dip direction only constrain the unoriented strike.
         oriented = np.where(
-            self.dip_known, _angular_difference(self.strike, plane.strike), unoriented
+            self.dip_known[segments],
+            _angular_difference(strike, plane.strike),
+            unoriented,
         )
+        return unoriented, oriented
+
+    def _plane_misfits(
+        self,
+        neighbours: tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]],
+        lat: float,
+        lon: float,
+        depth: float,
+        plane: NodalPlane,
+    ) -> npt.NDArray[np.float64]:
+        """`plane_misfits` given the centroid's `_neighbours`."""
+        nearest, weights = neighbours
+        unoriented, oriented = self._strike_misfits(nearest, plane)
 
         # Project the plane up-dip to the surface and find the nearest
         # similarly striking trace.
@@ -488,6 +550,12 @@ class FaultSegmentIndex:
         surface_distances = self._distances(
             surface_lat, surface_lon, 1, MAX_DISTANCE_KM
         )
+        # Only segments with a finite distance can match.
+        candidates = np.flatnonzero(np.isfinite(surface_distances))
+        surface_distances = surface_distances[candidates]
+        candidate_unoriented, candidate_oriented = self._strike_misfits(
+            candidates, plane
+        )
 
         def projected_distance(strike_misfit: npt.NDArray[np.float64]) -> float:
             matches = surface_distances[strike_misfit < STRIKE_MATCH_TOLERANCE]
@@ -495,14 +563,14 @@ class FaultSegmentIndex:
 
         return np.array(
             [
-                weights @ unoriented[nearest],
-                weights @ oriented[nearest],
+                weights @ unoriented,
+                weights @ oriented,
                 _known_weighted_mean(weights, np.abs(self.dip[nearest] - plane.dip)),
                 _known_weighted_mean(
                     weights, _angular_difference(self.rake[nearest], plane.rake)
                 ),
-                projected_distance(unoriented),
-                projected_distance(oriented),
+                projected_distance(candidate_unoriented),
+                projected_distance(candidate_oriented),
             ]
         )
 
@@ -773,9 +841,9 @@ class CMTClassifier:
             temperature; they sum to the log-odds.
         """
         lat, lon, depth = _parse_centroid(centroid)
-        difference = self.segments.plane_misfits(
-            lat, lon, depth, nodal_plane_1
-        ) - self.segments.plane_misfits(lat, lon, depth, nodal_plane_2)
+        difference = self.segments.misfit_difference(
+            lat, lon, depth, nodal_plane_1, nodal_plane_2
+        )
         temperature = depth_temperature(
             depth, self.temperature_scale, self.temperature_depth_rate
         )
