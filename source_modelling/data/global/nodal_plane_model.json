@@ -1,0 +1,22 @@
+{
+ "feature_names": [
+  "cfm_strike_unoriented",
+  "cfm_strike_oriented",
+  "cfm_dip_misfit",
+  "cfm_rake_misfit",
+  "log_projected_distance_unoriented",
+  "log_projected_distance_oriented"
+ ],
+ "weights": [
+  -0.020954587932964598,
+  -0.007830425014971946,
+  -0.0021863390745781794,
+  0.00017438515778716546,
+  -0.13266305939738696,
+  -0.3695726635883441
+ ],
+ "temperature": {
+  "scale": 1.0487015871834549,
+  "depth_rate": 0.002555004629679137
+ }
+}

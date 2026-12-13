@@ -14,9 +14,12 @@ one key can select the data of both packages. This package does not import
 ``region_geo`` and does not read its ``REGION_GEO_REGION`` environment
 variable.
 
-The package contains only the ``nz`` region. To use data for another
-place, register a `Region` whose files are absolute paths with
-`register_region`, then pass its key to the loaders:
+The package contains two regions. ``nz`` has the New Zealand CFM.
+``global`` has the GEM Global Active Faults Database
+(`source_modelling.active_faults`), a fallback for places without a
+region of their own. To use data for another place, register a `Region`
+whose files are absolute paths with `register_region`, then pass its key
+to the loaders:
 
 >>> from pathlib import Path
 >>> from source_modelling import focal_mechanism, regions
@@ -30,14 +33,18 @@ place, register a `Region` whose files are absolute paths with
 >>> classifier = focal_mechanism.CMTClassifier.load("xx")
 
 The nodal plane model of the ``nz`` region was fitted to New Zealand data
-(see `source_modelling.focal_mechanism`). A region without its own fit uses
-these weights.
+against the New Zealand CFM (see `source_modelling.focal_mechanism`). A
+region without its own fit uses these weights. The ``global`` region has
+its own weights, fitted to New Zealand and worldwide (SRCMOD) events
+against the GAF-DB, because the New Zealand weights are overconfident with
+the coarser GAF-DB (see ``scripts/evaluate_fault_model_transfer.py``).
 """
 
 from dataclasses import dataclass
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from typing import Literal
 
 import pyproj
 
@@ -85,16 +92,22 @@ class Region:
     name : str
         Full name of the region.
     fault_model_file : str | Path
-        GeoJSON community fault model with the attribute names of the New
-        Zealand CFM (see
-        `source_modelling.community_fault_model.load_community_fault_model`).
-        Its CRS comes from the ``crs`` member of the file.
+        The fault model. For ``fault_model_format="cfm"``, a GeoJSON
+        community fault model with the attribute names of the New Zealand
+        CFM (see
+        `source_modelling.community_fault_model.load_community_fault_model`),
+        whose CRS comes from the ``crs`` member of the file. For
+        ``"gem"``, a GEM GAF-DB file (see
+        `source_modelling.active_faults.load_active_faults`).
     fault_model_crs : pyproj.CRS | str | int | None, optional
         Projected CRS to put the fault traces in, None to keep the CRS of
-        the file. A file in a geographic CRS needs one.
+        the file. A file in a geographic CRS needs one. Only for ``"cfm"``.
     nodal_plane_model_file : str | Path, optional
         JSON nodal plane model (weights and depth temperature). The default
-        is the model of the ``nz`` region, fitted to New Zealand data.
+        is the model of the ``nz`` region, fitted to New Zealand data
+        against the New Zealand CFM.
+    fault_model_format : {"cfm", "gem"}, optional
+        The format of ``fault_model_file``, ``"cfm"`` by default.
     """
 
     key: str
@@ -104,7 +117,7 @@ class Region:
     """Full name of the region."""
 
     fault_model_file: str | Path
-    """GeoJSON community fault model."""
+    """The fault model file, in `fault_model_format`."""
 
     fault_model_crs: pyproj.CRS | str | int | None = None
     """Projected CRS of the fault traces, None for the CRS of the file."""
@@ -112,9 +125,12 @@ class Region:
     nodal_plane_model_file: str | Path = "nz/nodal_plane_model.json"
     """JSON nodal plane model; the default was fitted to New Zealand data."""
 
+    fault_model_format: Literal["cfm", "gem"] = "cfm"
+    """``"cfm"`` for a CFM-style GeoJSON, ``"gem"`` for a GEM GAF-DB file."""
+
     @property
     def fault_model_path(self) -> Path | Traversable:
-        """Path | Traversable: The community fault model file."""
+        """Path | Traversable: The fault model file."""
         return _data_path(self.fault_model_file)
 
     @property
@@ -129,6 +145,13 @@ REGIONS: dict[str, Region] = {
         name="New Zealand",
         fault_model_file="nz/NZ_CFM_v1_0.geojson",
         nodal_plane_model_file="nz/nodal_plane_model.json",
+    ),
+    "global": Region(
+        key="global",
+        name="Global (GEM Global Active Faults Database)",
+        fault_model_file="global/gem_active_faults.npz",
+        nodal_plane_model_file="global/nodal_plane_model.json",
+        fault_model_format="gem",
     ),
 }
 """dict[str, Region]: The known regions by key, built-in and registered."""

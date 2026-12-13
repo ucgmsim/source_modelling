@@ -1,8 +1,17 @@
+import dataclasses
+
 import numpy as np
 import pyproj
 import pytest
+import shapely
 
-from source_modelling import community_fault_model, focal_mechanism, regions, slab2
+from source_modelling import (
+    active_faults,
+    community_fault_model,
+    focal_mechanism,
+    regions,
+    slab2,
+)
 from source_modelling.community_fault_model import NodalPlane
 from source_modelling.focal_mechanism import TectonicType
 from tests.fault_models import SANTIAGO, UTM_19S
@@ -374,3 +383,142 @@ def test_fault_segment_index_rejects_mixed_crs(chile_region: regions.Region):
     nz = community_fault_model.get_community_fault_model()[:1]
     with pytest.raises(ValueError, match="same CRS"):
         focal_mechanism.FaultSegmentIndex(chile + nz)
+
+
+def _active_fault(
+    coords: list[tuple[float, float]], dip: float = 60.0, rake: float = 90.0
+) -> active_faults.ActiveFault:
+    return active_faults.ActiveFault(
+        trace=shapely.LineString(coords),
+        catalog_id="XX_1",
+        name="",
+        slip_type="Reverse",
+        dip=dip,
+        rake=rake,
+        dip_direction=None,
+        dip_imputed=False,
+        rake_imputed=False,
+    )
+
+
+KM_PER_DEGREE = focal_mechanism.EARTH_RADIUS_KM * np.pi / 180.0
+
+
+@pytest.mark.parametrize(
+    "coords, lat, lon, expected_degrees",
+    [
+        # Beside the middle of an equatorial segment.
+        ([(0.0, 0.0), (1.0, 0.0)], 1.0, 0.5, 1.0),
+        # Beyond its end.
+        ([(0.0, 0.0), (1.0, 0.0)], 0.0, 2.0, 1.0),
+        # On it.
+        ([(0.0, 0.0), (1.0, 0.0)], 0.0, 0.25, 0.0),
+        # A segment across the antimeridian, queried in either convention.
+        ([(179.5, 0.0), (-179.5, 0.0)], 0.5, 180.0, 0.5),
+        ([(179.5, 0.0), (-179.5, 0.0)], 0.5, -180.0, 0.5),
+        # A meridian segment, beside it at 60 degrees north (shorter degrees of longitude).
+        ([(10.0, 59.0), (10.0, 61.0)], 60.0, 11.0, None),
+    ],
+)
+def test_great_circle_segment_distances(
+    coords: list[tuple[float, float]],
+    lat: float,
+    lon: float,
+    expected_degrees: float | None,
+):
+    index = focal_mechanism.FaultSegmentIndex([_active_fault(coords)])
+    assert index.crs.is_geographic
+    distance = index._distances(lat, lon, 1)[0]
+    if expected_degrees is None:
+        # The cross-track distance at 60N from a meridian 1 degree away.
+        expected = np.degrees(
+            np.arcsin(np.cos(np.radians(60.0)) * np.sin(np.radians(1.0)))
+        )
+        assert distance == pytest.approx(expected * KM_PER_DEGREE, rel=1e-6)
+    else:
+        assert distance == pytest.approx(expected_degrees * KM_PER_DEGREE, abs=1e-6)
+
+
+def test_geographic_prefilter_is_exact():
+    index = focal_mechanism.FaultSegmentIndex(active_faults.load_active_faults())
+    rng = np.random.default_rng(3)
+    points = zip(
+        rng.uniform(-60.0, 70.0, 50).tolist(), rng.uniform(-180.0, 180.0, 50).tolist()
+    )
+    for lat, lon in points:
+        exact = focal_mechanism._great_circle_segment_distances(
+            focal_mechanism._unit_vectors(np.array([[lon, lat]]))[0],
+            index._start_unit,
+            index._end_unit,
+            index._normal,
+            index._has_arc,
+        )
+        nearest = index._distances(lat, lon, focal_mechanism.FAULT_NEIGHBOURS)
+        assert np.sort(nearest)[:8] == pytest.approx(np.sort(exact)[:8])
+        within = index._distances(lat, lon, 1, focal_mechanism.MAX_DISTANCE_KM)
+        close = exact < focal_mechanism.MAX_DISTANCE_KM
+        assert within[close] == pytest.approx(exact[close])
+
+
+def test_geographic_index_matches_projected():
+    # The GAF-DB New Zealand faults, in longitude and latitude and in NZTM.
+    geographic = [
+        f for f in active_faults.load_active_faults() if f.catalog_id.startswith("NZ")
+    ]
+    to_nztm = pyproj.Transformer.from_crs("OGC:CRS84", 2193, always_xy=True)
+    projected = [
+        dataclasses.replace(
+            fault,
+            trace=shapely.transform(
+                fault.trace, lambda c: np.column_stack(to_nztm.transform(*c.T))
+            ),
+            crs=community_fault_model.CFM_CRS,
+        )
+        for fault in geographic
+    ]
+    geographic_index = focal_mechanism.FaultSegmentIndex(geographic)
+    projected_index = focal_mechanism.FaultSegmentIndex(projected)
+    assert geographic_index.strike == pytest.approx(projected_index.strike, abs=1e-6)
+    misfits = [
+        index.plane_misfits(*CENTROID, PLANE_1)
+        for index in (geographic_index, projected_index)
+    ]
+    # A sphere against the NZTM ellipsoid projection: within 1%.
+    assert misfits[0] == pytest.approx(misfits[1], rel=0.01, abs=1e-3)
+
+
+def test_unknown_dip_and_rake_say_nothing():
+    index = focal_mechanism.FaultSegmentIndex(
+        [_active_fault([(170.0, -42.0), (171.0, -42.0)], dip=np.nan, rake=np.nan)]
+    )
+    for plane in (PLANE_1, PLANE_2):
+        misfits = index.plane_misfits(-42.1, 170.5, 5.0, plane)
+        assert misfits[2] == misfits[3] == 0.0
+    # Known neighbours alone set the misfit.
+    index = focal_mechanism.FaultSegmentIndex(
+        [
+            _active_fault([(170.0, -42.0), (171.0, -42.0)], dip=np.nan, rake=np.nan),
+            _active_fault([(170.0, -42.2), (171.0, -42.2)], dip=40.0, rake=90.0),
+        ]
+    )
+    misfits = index.plane_misfits(-42.1, 170.5, 5.0, NodalPlane(90.0, 50.0, 80.0))
+    assert misfits[2] == pytest.approx(10.0)
+    assert misfits[3] == pytest.approx(10.0)
+
+
+def test_global_classifier():
+    classifier = focal_mechanism.CMTClassifier.load("global")
+    assert classifier is focal_mechanism.CMTClassifier.load("global")
+    assert classifier.segments.crs == active_faults.ACTIVE_FAULTS_CRS
+    assert classifier.slab_model is slab2.SlabModel.load()
+    assert not np.allclose(
+        classifier.weights, focal_mechanism.CMTClassifier.load().weights
+    )
+    # The 1999 Chi-Chi earthquake ruptured the east-dipping Chelungpu thrust
+    # (SRCMOD s1999CHICHI01MAxx); the other plane dips steeply south-east.
+    centroid = [23.869, 120.84, 7.0]
+    fault = NodalPlane(5.0, 30.0, 55.0)
+    auxiliary = NodalPlane(225.8, 65.6, 109.5)
+    assert classifier.most_likely_nodal_plane(centroid, auxiliary, fault) == fault
+    with pytest.raises(ValueError, match="not a community fault model"):
+        community_fault_model.get_community_fault_model("global")

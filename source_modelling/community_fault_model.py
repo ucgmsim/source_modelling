@@ -491,8 +491,20 @@ def get_community_fault_model(
     -------
     list[CommunityFault]
         A list of CommunityFault objects.
+
+    Raises
+    ------
+    ValueError
+        If the fault model of the region is not a community fault model
+        (for example the GAF-DB of the ``"global"`` region).
     """
     region_data = regions.get_region(region)
+    if region_data.fault_model_format != "cfm":
+        raise ValueError(
+            f"Region {region_data.key!r} has a {region_data.fault_model_format!r}"
+            " fault model, not a community fault model. Load it with"
+            " source_modelling.active_faults.load_active_faults."
+        )
     return load_community_fault_model(
         region_data.fault_model_path, region_data.fault_model_crs
     )
