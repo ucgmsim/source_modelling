@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import numpy as np
 import pyproj
 import pytest
@@ -7,13 +5,7 @@ import pytest
 from source_modelling import community_fault_model, focal_mechanism, regions, slab2
 from source_modelling.community_fault_model import NodalPlane
 from source_modelling.focal_mechanism import TectonicType
-from tests.test_community_fault_model import (
-    SANTIAGO,
-    UTM_19S,
-    _write_cfm,
-    chile_properties,
-    chile_trace,
-)
+from tests.fault_models import SANTIAGO, UTM_19S
 
 # 2003 Fiordland earthquake (GeoNet 2103645), a Puysegur interface event.
 CENTROID = np.array([-45.1929, 166.83, 22.0])
@@ -335,21 +327,6 @@ def test_loaders_are_cached():
     assert classifier.moho_model is focal_mechanism.MohoModel.load()
     with pytest.raises(KeyError, match="Unknown region"):
         focal_mechanism.CMTClassifier.load("xx")
-
-
-@pytest.fixture
-def chile_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> regions.Region:
-    """A registered region with a UTM 19S fault model."""
-    monkeypatch.setattr(regions, "REGIONS", dict(regions.REGIONS))
-    fault_model = tmp_path / "chile.geojson"
-    _write_cfm(
-        fault_model,
-        [(chile_trace(), chile_properties())],
-        crs="urn:ogc:def:crs:EPSG::32719",
-    )
-    region = regions.Region(key="cl", name="Chile", fault_model_file=fault_model)
-    regions.register_region(region)
-    return region
 
 
 def test_classifier_for_registered_region(chile_region: regions.Region):

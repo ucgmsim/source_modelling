@@ -1,4 +1,3 @@
-import json
 import sys
 from pathlib import Path
 
@@ -9,6 +8,13 @@ import pytest
 
 from source_modelling import community_fault_model, regions
 from source_modelling.community_fault_model import MovementSense, NodalPlane
+from tests.fault_models import (
+    UTM_19S,
+    cfm_properties,
+    chile_properties,
+    chile_trace,
+    write_cfm,
+)
 
 
 def test_can_load_community_fault_model():
@@ -112,70 +118,6 @@ def test_most_likely_nodal_plane():
     assert correct >= 305
 
 
-def _cfm_properties(**overrides: object) -> dict[str, object]:
-    properties: dict[str, object] = {
-        "Name": "Test Fault",
-        "Fault_stat": "A-US",
-        "Domain_No": 18,
-        "Dip_pref": 60,
-        "Dip_min": 45.0,
-        "Dip_max": 75.0,
-        "Dip_dir": "SE",
-        "Dom_sense": "dextral",
-        "Sub_sense": "reverse",
-        "Rake_pref": 160,
-        "Rake_minus": 140,
-        "Rake_plus": 180,
-        "SR_pref": 1.5,
-        "SR_min": 0.5,
-        "SR_max": 2.5,
-        "SRT_pref": "12",
-        "SRT_gen": "1,000s yrs",
-        "UpdDth_prf": 1.0,
-        "UpdDth_min": 0.5,
-        "UpdDth_max": 2.0,
-        "Depth_Dfc": 14.5,
-        "Method_Dfc": 3,
-        "Depth_D90": 12.25,
-        "Method_D90": 2.0,
-        "QualCode": 2,
-        "References": "Somebody et al. 2020",
-        "Comments": "a comment",
-    }
-    properties.update(overrides)
-    return properties
-
-
-def _write_cfm(
-    path: Path,
-    features: list[tuple[np.ndarray, dict[str, object]]],
-    crs: str | None = None,
-):
-    """Write (x, y) traces and properties as a CFM-like GeoJSON file.
-
-    Without ``crs`` the file has no ``crs`` member and the traces are NZTM
-    (easting, northing).
-    """
-    feature_collection: dict[str, object] = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "geometry": {
-                    "type": "LineString",
-                    # GeoJSON stores (x=easting, y=northing).
-                    "coordinates": trace.tolist(),
-                },
-                "properties": properties,
-            }
-            for trace, properties in features
-        ],
-    }
-    if crs is not None:
-        feature_collection["crs"] = {"type": "name", "properties": {"name": crs}}
-    path.write_text(json.dumps(feature_collection), encoding="utf-8")
-
-
 def _trace_with_strike(target_strike: float) -> np.ndarray:
     """Return a 10 km NZTM (easting, northing) trace whose strike is target_strike."""
     start = np.array([1_570_000.0, 5_180_000.0])
@@ -197,13 +139,13 @@ def _trace_with_strike(target_strike: float) -> np.ndarray:
 def test_load_community_fault_model_maps_properties(tmp_path: Path):
     trace = _trace_with_strike(30.0)
     cfm_ffp = tmp_path / "cfm.geojson"
-    _write_cfm(
+    write_cfm(
         cfm_ffp,
         [
-            (trace, _cfm_properties()),
+            (trace, cfm_properties()),
             (
                 trace,
-                _cfm_properties(
+                cfm_properties(
                     Name="Other Fault",
                     Fault_stat="N-PS",
                     Domain_No=5,
@@ -276,7 +218,7 @@ def test_load_community_fault_model_trace_orientation_boundary(
 ):
     trace = _trace_with_strike(strike)
     cfm_ffp = tmp_path / "cfm.geojson"
-    _write_cfm(cfm_ffp, [(trace, _cfm_properties(Dip_dir="N"))])
+    write_cfm(cfm_ffp, [(trace, cfm_properties(Dip_dir="N"))])
     (fault,) = community_fault_model.load_community_fault_model(cfm_ffp)
     expected = trace[::-1] if reversed_ else trace
     np.testing.assert_allclose(np.asarray(fault.trace.coords), expected)
@@ -311,32 +253,12 @@ def test_get_community_fault_model_region_key():
         community_fault_model.get_community_fault_model("xx")
 
 
-SANTIAGO = (-33.45, -70.66)
-UTM_19S = pyproj.CRS.from_epsg(32719)
-
-
-def chile_trace(length: float = 10_000.0) -> np.ndarray:
-    """A north-striking trace near Santiago in UTM 19S (easting, northing)."""
-    lat, lon = SANTIAGO
-    end_lon, end_lat, _ = pyproj.Geod(ellps="WGS84").fwd(lon, lat, 0.0, length)
-    to_utm = pyproj.Transformer.from_crs("EPSG:4326", UTM_19S, always_xy=True)
-    easting, northing = to_utm.transform([lon, end_lon], [lat, end_lat])
-    return np.column_stack([easting, northing])
-
-
-def chile_properties(**overrides: object) -> dict[str, object]:
-    """CFM properties of a north-striking, east-dipping fault with no domain."""
-    properties = _cfm_properties(Dip_dir="E", **overrides)
-    del properties["Domain_No"]
-    return properties
-
-
 def test_load_community_fault_model_utm_without_domain(tmp_path: Path):
     trace = chile_trace()
     cfm_ffp = tmp_path / "chile.geojson"
-    _write_cfm(
+    write_cfm(
         cfm_ffp,
-        [(trace, chile_properties()), (trace, _cfm_properties(Domain_No=None))],
+        [(trace, chile_properties()), (trace, cfm_properties(Domain_No=None))],
         crs="urn:ogc:def:crs:EPSG::32719",
     )
     fault, null_domain = community_fault_model.load_community_fault_model(cfm_ffp)
@@ -356,7 +278,7 @@ def test_load_community_fault_model_reprojects_geographic_file(tmp_path: Path):
     to_wgs84 = pyproj.Transformer.from_crs(UTM_19S, "OGC:CRS84", always_xy=True)
     lon, lat = to_wgs84.transform(trace[:, 0], trace[:, 1])
     cfm_ffp = tmp_path / "chile_lon_lat.geojson"
-    _write_cfm(
+    write_cfm(
         cfm_ffp,
         [(np.column_stack([lon, lat]), chile_properties())],
         crs="urn:ogc:def:crs:OGC:1.3:CRS84",
@@ -375,7 +297,7 @@ def test_load_community_fault_model_reprojects_geographic_file(tmp_path: Path):
 def test_load_community_fault_model_rejects_non_metre_crs(tmp_path: Path):
     cfm_ffp = tmp_path / "feet.geojson"
     # NAD83 / California zone 3 (ftUS).
-    _write_cfm(
+    write_cfm(
         cfm_ffp,
         [(np.array([[6e6, 2e6], [6e6, 2.03e6]]), chile_properties())],
         crs="urn:ogc:def:crs:EPSG::2227",
@@ -384,20 +306,7 @@ def test_load_community_fault_model_rejects_non_metre_crs(tmp_path: Path):
         community_fault_model.load_community_fault_model(cfm_ffp)
 
 
-def test_community_fault_model_of_registered_region(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(regions, "REGIONS", dict(regions.REGIONS))
-    cfm_ffp = tmp_path / "chile.geojson"
-    _write_cfm(
-        cfm_ffp,
-        [(chile_trace(), chile_properties())],
-        crs="urn:ogc:def:crs:EPSG::32719",
-    )
-    regions.register_region(
-        regions.Region(key="cl", name="Chile", fault_model_file=cfm_ffp)
-    )
-
+def test_community_fault_model_of_registered_region(chile_region: regions.Region):
     (fault,) = community_fault_model.get_community_fault_model("cl")
     assert fault.crs == UTM_19S
     gdf = community_fault_model.community_fault_model_as_geodataframe("cl")

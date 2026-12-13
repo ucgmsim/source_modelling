@@ -24,21 +24,25 @@ def test_seismogenic_zone():
     assert puysegur.seismogenic_zone == slab2.SeismogenicZone(30.0, 90.0)
 
 
-def _synthetic_slab_grids() -> dict[str, np.ndarray]:
+def _synthetic_slab_grids() -> dict[str, slab2.SlabGrid]:
     lats = np.array([-42.0, -41.0])
     return {
         # A region in 0..360 longitudes whose strike wraps through north.
-        "aaa_lat": lats,
-        "aaa_lon": np.array([181.0, 182.0]),
-        "aaa_depth": np.array([[10.0, 20.0], [30.0, 40.0]]),
-        "aaa_dip": np.array([[10.0, 10.0], [30.0, 30.0]]),
-        "aaa_strike": np.array([[350.0, 10.0], [350.0, 10.0]]),
+        "aaa": slab2.SlabGrid(
+            lats,
+            np.array([181.0, 182.0]),
+            depth=np.array([[10.0, 20.0], [30.0, 40.0]]),
+            dip=np.array([[10.0, 10.0], [30.0, 30.0]]),
+            strike=np.array([[350.0, 10.0], [350.0, 10.0]]),
+        ),
         # A region in -180..180 longitudes.
-        "bbb_lat": lats,
-        "bbb_lon": np.array([170.0, 171.0]),
-        "bbb_depth": np.full((2, 2), 50.0),
-        "bbb_dip": np.full((2, 2), 45.0),
-        "bbb_strike": np.full((2, 2), 90.0),
+        "bbb": slab2.SlabGrid(
+            lats,
+            np.array([170.0, 171.0]),
+            depth=np.full((2, 2), 50.0),
+            dip=np.full((2, 2), 45.0),
+            strike=np.full((2, 2), 90.0),
+        ),
     }
 
 
@@ -77,11 +81,13 @@ def test_slab_model_region_crossing_antimeridian():
     # 180 and whose last longitude only just passes it: queries on either side
     # of the antimeridian, in either convention, fall inside the region.
     grids = {
-        "aaa_lat": np.array([-42.0, -41.0]),
-        "aaa_lon": np.array([179.0, 180.0, 180.5]),
-        "aaa_depth": np.array([[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]]),
-        "aaa_dip": np.full((2, 3), 15.0),
-        "aaa_strike": np.full((2, 3), 45.0),
+        "aaa": slab2.SlabGrid(
+            np.array([-42.0, -41.0]),
+            np.array([179.0, 180.0, 180.5]),
+            depth=np.array([[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]]),
+            dip=np.full((2, 3), 15.0),
+            strike=np.full((2, 3), 45.0),
+        ),
     }
     slab_model = slab2.SlabModel(grids)
 
@@ -98,11 +104,13 @@ def test_slab_model_region_in_signed_longitudes():
     # A global region given in -180..180 longitudes, ending exactly at 180,
     # must be queried in that convention.
     grids = {
-        "aaa_lat": np.array([-42.0, -41.0]),
-        "aaa_lon": np.array([-180.0, -10.0, 10.0, 180.0]),
-        "aaa_depth": np.array([[5.0, 10.0, 30.0, 40.0], [5.0, 10.0, 30.0, 40.0]]),
-        "aaa_dip": np.full((2, 4), 20.0),
-        "aaa_strike": np.full((2, 4), 270.0),
+        "aaa": slab2.SlabGrid(
+            np.array([-42.0, -41.0]),
+            np.array([-180.0, -10.0, 10.0, 180.0]),
+            depth=np.array([[5.0, 10.0, 30.0, 40.0], [5.0, 10.0, 30.0, 40.0]]),
+            dip=np.full((2, 4), 20.0),
+            strike=np.full((2, 4), 270.0),
+        ),
     }
     slab_model = slab2.SlabModel(grids)
 
@@ -143,16 +151,20 @@ def test_query_around_the_world(lat: float, lon: float, zone: str):
 
 def test_overlapping_zones_take_the_closest_depth():
     grids = {
-        "aaa_lat": np.array([-42.0, -41.0]),
-        "aaa_lon": np.array([170.0, 171.0]),
-        "aaa_depth": np.full((2, 2), 20.0),
-        "aaa_dip": np.full((2, 2), 10.0),
-        "aaa_strike": np.full((2, 2), 30.0),
-        "bbb_lat": np.array([-42.0, -41.0]),
-        "bbb_lon": np.array([170.0, 171.0]),
-        "bbb_depth": np.full((2, 2), 200.0),
-        "bbb_dip": np.full((2, 2), 60.0),
-        "bbb_strike": np.full((2, 2), 210.0),
+        "aaa": slab2.SlabGrid(
+            np.array([-42.0, -41.0]),
+            np.array([170.0, 171.0]),
+            depth=np.full((2, 2), 20.0),
+            dip=np.full((2, 2), 10.0),
+            strike=np.full((2, 2), 30.0),
+        ),
+        "bbb": slab2.SlabGrid(
+            np.array([-42.0, -41.0]),
+            np.array([170.0, 171.0]),
+            depth=np.full((2, 2), 200.0),
+            dip=np.full((2, 2), 60.0),
+            strike=np.full((2, 2), 210.0),
+        ),
     }
     slab_model = slab2.SlabModel(grids)
     assert slab_model.query(-41.5, 170.5).zone == "aaa"
@@ -171,3 +183,20 @@ def test_packaged_overlap_uses_depth():
     assert deep.zone == "hal"
     assert shallow.depth < 50
     assert deep.depth > 500
+
+
+def test_quantised_grids_are_decoded():
+    quantised = slab2.SlabGrid(
+        np.array([-42.0, -41.0]),
+        np.array([170.0, 171.0, 172.0]),
+        depth=np.array([[200, 200, 200], [200, 200, slab2.FILL]], dtype=np.int16),
+        dip=np.full((2, 3), 1500, dtype=np.int16),
+        strike=np.full((2, 3), 9000, dtype=np.int16),
+        depth_quantum=0.05,
+        angle_quantum=0.01,
+    )
+    slab_model = slab2.SlabModel({"aaa": quantised})
+    slab = slab_model.query(-41.5, 170.5)
+    assert (slab.depth, slab.dip, slab.strike) == pytest.approx((10.0, 15.0, 90.0))
+    # The cell with a FILL corner is outside the slab.
+    assert not slab_model.query(-41.5, 171.5).present

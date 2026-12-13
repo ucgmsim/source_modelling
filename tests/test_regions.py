@@ -4,10 +4,15 @@ import pytest
 
 from source_modelling import regions
 
+pytestmark = pytest.mark.usefixtures("isolated_regions")
 
-@pytest.fixture(autouse=True)
-def restore_regions(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(regions, "REGIONS", dict(regions.REGIONS))
+
+@pytest.fixture
+def fault_model(tmp_path: Path) -> Path:
+    """A placeholder fault model file."""
+    fault_model = tmp_path / "faults.geojson"
+    fault_model.write_text("{}")
+    return fault_model
 
 
 def test_nz_region_files_exist():
@@ -24,18 +29,14 @@ def test_unknown_region():
         regions.get_region("xx")
 
 
-def test_region_defaults(tmp_path: Path):
-    fault_model = tmp_path / "faults.geojson"
-    fault_model.write_text("{}")
+def test_region_defaults(fault_model: Path):
     region = regions.Region(key="xx", name="Somewhere", fault_model_file=fault_model)
     assert region.fault_model_path == fault_model
     # Without its own fit a region uses the New Zealand nodal plane model.
     assert region.nodal_plane_model_path == regions.get_region().nodal_plane_model_path
 
 
-def test_register_region(tmp_path: Path):
-    fault_model = tmp_path / "faults.geojson"
-    fault_model.write_text("{}")
+def test_register_region(fault_model: Path):
     region = regions.Region(key="xx", name="Somewhere", fault_model_file=fault_model)
     regions.register_region(region)
     assert regions.get_region("xx") is region
@@ -57,9 +58,7 @@ def test_register_region_rejects_bad_key(tmp_path: Path, key: str):
         regions.register_region(region)
 
 
-def test_register_region_rejects_missing_file(tmp_path: Path):
-    fault_model = tmp_path / "faults.geojson"
-    fault_model.write_text("{}")
+def test_register_region_rejects_missing_file(tmp_path: Path, fault_model: Path):
     region = regions.Region(
         key="xx",
         name="Somewhere",

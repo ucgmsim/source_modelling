@@ -602,8 +602,9 @@ def most_likely_nodal_plane(
     nodal_plane_2 : NodalPlane
         The second nodal plane.
     region : str, optional
-        The region key of the nodal plane model and the slab and Moho grids
-        (see `source_modelling.regions`), ``"nz"`` by default.
+        The region key of the fault model and nodal plane model (see
+        `source_modelling.regions`), ``"nz"`` by default. The slab and Moho
+        grids are global.
 
     Returns
     -------

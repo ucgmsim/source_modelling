@@ -202,8 +202,7 @@ class MohoModel:
     lat : npt.NDArray
         Increasing grid latitudes in degrees.
     lon : npt.NDArray
-        Increasing grid longitudes in degrees, in 0..360 (if the first is
-        not negative) or -180..180.
+        Increasing grid longitudes in degrees, in any convention.
     depth : npt.NDArray
         Moho depth in km, shape ``(len(lat), len(lon))``.
     """
@@ -216,13 +215,12 @@ class MohoModel:
         lat : npt.NDArray
             Increasing grid latitudes in degrees.
         lon : npt.NDArray
-            Increasing grid longitudes in degrees, in 0..360 (if the first
-            is not negative) or -180..180.
+            Increasing grid longitudes in degrees, in any convention.
         depth : npt.NDArray
             Moho depth in km, shape ``(len(lat), len(lon))``.
         """
-        # Queries are wrapped into the longitude convention of the grid.
-        self._positive_lon = bool(lon[0] >= 0.0)
+        # Queries are wrapped into the longitudes of the grid.
+        self._lon_start = float(lon[0])
         # Outside the grid there is no Moho above the slab.
         self._interpolator = sp.interpolate.RegularGridInterpolator(
             (lat, lon), depth, bounds_error=False, fill_value=np.inf
@@ -256,9 +254,7 @@ class MohoModel:
         float
             Moho depth in km, infinite outside the grid.
         """
-        return float(
-            self._interpolator([lat, wrap_longitude(lon, self._positive_lon)])[0]
-        )
+        return float(self._interpolator([lat, wrap_longitude(lon, self._lon_start)])[0])
 
 
 class FaultSegmentIndex:

@@ -16,6 +16,7 @@ Examples
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Mapping
 from importlib import resources
@@ -63,6 +64,9 @@ SEISMOGENIC_ZONES = {
 
 _DATA_FILE = resources.files(source_modelling) / "data" / "global" / "slab2.npz"
 
+FILL = np.iinfo(np.int16).min
+"""Value of quantised (integer) grids outside the slab."""
+
 
 class SlabQuery(NamedTuple):
     """Slab surface properties at a location."""
@@ -88,15 +92,91 @@ class SlabQuery(NamedTuple):
         return bool(np.isfinite(self.depth))
 
 
-class _Zone(NamedTuple):
-    """Interpolator and bounds of one Slab2 zone."""
+class SlabGrid(NamedTuple):
+    """Slab2 grids of one zone.
+
+    Depth, dip and strike are either floats, NaN outside the slab, or
+    integer multiples of their quantum, `FILL` outside the slab.
+    """
+
+    lat: npt.NDArray
+    """Increasing grid latitudes in degrees."""
+
+    lon: npt.NDArray
+    """Increasing grid longitudes in degrees, in any convention."""
+
+    depth: npt.NDArray
+    """Slab surface depth in km (positive down), shape ``(len(lat), len(lon))``."""
+
+    dip: npt.NDArray
+    """Slab surface dip in degrees."""
+
+    strike: npt.NDArray
+    """Slab surface strike in degrees."""
+
+    depth_quantum: float = 1.0
+    """Depth step in km of integer depths."""
+
+    angle_quantum: float = 1.0
+    """Angle step in degrees of integer dips and strikes."""
+
+
+def _decode(values: npt.NDArray, quantum: float) -> npt.NDArray:
+    """Float values of a grid, NaN outside the slab."""
+    if np.issubdtype(values.dtype, np.integer):
+        return np.where(values == FILL, np.nan, values * quantum)
+    return np.asarray(values, dtype=float)
+
+
+@dataclasses.dataclass(eq=False)
+class _Zone:
+    """Grids of one Slab2 zone, interpolated on first use."""
 
     code: str
     seismogenic_zone: SeismogenicZone
-    positive_lon: bool
-    lat_bounds: tuple[float, float]
-    lon_bounds: tuple[float, float]
-    interpolator: sp.interpolate.RegularGridInterpolator
+    grid: SlabGrid
+
+    def wrap(self, lat: float, lon: float) -> float | None:
+        """Longitude of a location in the grid's convention.
+
+        Parameters
+        ----------
+        lat : float
+            Latitude in degrees.
+        lon : float
+            Longitude in degrees, in any convention.
+
+        Returns
+        -------
+        float | None
+            The longitude wrapped to the grid, None outside its bounds.
+        """
+        lon = wrap_longitude(lon, float(self.grid.lon[0]))
+        inside = (
+            self.grid.lat[0] <= lat <= self.grid.lat[-1] and lon <= self.grid.lon[-1]
+        )
+        return lon if inside else None
+
+    @functools.cached_property
+    def interpolator(self) -> sp.interpolate.RegularGridInterpolator:
+        """Bilinear interpolator of depth, dip and the strike unit vector."""
+        grid = self.grid
+        strike = np.radians(_decode(grid.strike, grid.angle_quantum))
+        values = np.stack(
+            [
+                _decode(grid.depth, grid.depth_quantum),
+                _decode(grid.dip, grid.angle_quantum),
+                np.sin(strike),
+                np.cos(strike),
+            ],
+            axis=-1,
+        )
+        return sp.interpolate.RegularGridInterpolator(
+            (np.asarray(grid.lat, dtype=float), np.asarray(grid.lon, dtype=float)),
+            values,
+            bounds_error=False,
+            fill_value=np.nan,
+        )
 
 
 class SlabModel:
@@ -105,16 +185,13 @@ class SlabModel:
     The grids of each Slab2 zone are interpolated bilinearly. Strike is
     interpolated as a unit vector to avoid wraparound. Where the footprints
     of several zones overlap, a query with a depth takes the zone whose
-    surface is closest in depth, as CatSep does.
+    surface is closest in depth, as CatSep does. A zone's grids are decoded
+    and interpolated only when a query first falls inside its bounds.
 
     Parameters
     ----------
-    grids : Mapping[str, npt.NDArray]
-        Mapping with keys ``<zone>_lat``, ``<zone>_lon``, ``<zone>_depth``,
-        ``<zone>_dip`` and ``<zone>_strike`` for each zone. Depth is in km
-        (positive down), dip and strike in degrees, NaN outside the slab.
-        Longitudes are in 0..360 (if the first is not negative) or
-        -180..180.
+    grids : Mapping[str, SlabGrid]
+        The grids of each zone, by zone code.
     seismogenic_zones : Mapping[str, SeismogenicZone], optional
         Seismogenic zone of each zone; others take
         `DEFAULT_SEISMOGENIC_ZONE`.
@@ -122,50 +199,23 @@ class SlabModel:
 
     def __init__(
         self,
-        grids: Mapping[str, npt.NDArray],
+        grids: Mapping[str, SlabGrid],
         seismogenic_zones: Mapping[str, SeismogenicZone] = SEISMOGENIC_ZONES,
     ):
-        """Create a slab model from named grids.
+        """Create a slab model from the grids of each zone.
 
         Parameters
         ----------
-        grids : Mapping[str, npt.NDArray]
-            Mapping with keys ``<zone>_lat``, ``<zone>_lon``,
-            ``<zone>_depth``, ``<zone>_dip`` and ``<zone>_strike`` for each
-            zone. Depth is in km (positive down), dip and strike in degrees,
-            NaN outside the slab. Longitudes are in 0..360 (if the first is
-            not negative) or -180..180.
+        grids : Mapping[str, SlabGrid]
+            The grids of each zone, by zone code.
         seismogenic_zones : Mapping[str, SeismogenicZone], optional
             Seismogenic zone of each zone; others take
             `DEFAULT_SEISMOGENIC_ZONE`.
         """
-        self._zones: list[_Zone] = []
-        for code in sorted({key.rsplit("_", 1)[0] for key in grids}):
-            lats = np.asarray(grids[f"{code}_lat"], dtype=float)
-            lons = np.asarray(grids[f"{code}_lon"], dtype=float)
-            strike = np.radians(grids[f"{code}_strike"])
-            values = np.stack(
-                [
-                    grids[f"{code}_depth"],
-                    grids[f"{code}_dip"],
-                    np.sin(strike),
-                    np.cos(strike),
-                ],
-                axis=-1,
-            )
-            interpolator = sp.interpolate.RegularGridInterpolator(
-                (lats, lons), values, bounds_error=False, fill_value=np.nan
-            )
-            self._zones.append(
-                _Zone(
-                    code,
-                    seismogenic_zones.get(code, DEFAULT_SEISMOGENIC_ZONE),
-                    bool(lons[0] >= 0.0),
-                    (lats[0], lats[-1]),
-                    (lons[0], lons[-1]),
-                    interpolator,
-                )
-            )
+        self._zones = [
+            _Zone(code, seismogenic_zones.get(code, DEFAULT_SEISMOGENIC_ZONE), grid)
+            for code, grid in sorted(grids.items())
+        ]
 
     @property
     def zones(self) -> list[str]:
@@ -185,20 +235,14 @@ class SlabModel:
         with _DATA_FILE.open("rb") as handle, np.load(handle) as data:
             depth_quantum = float(data["depth_quantum_km"])
             angle_quantum = float(data["angle_quantum_deg"])
-            fill = np.iinfo(np.int16).min
-            grids = {}
-            for code in data["zones"]:
-                grids[f"{code}_lat"] = data[f"{code}_lat"]
-                grids[f"{code}_lon"] = data[f"{code}_lon"]
-                for name, quantum in (
-                    ("depth", depth_quantum),
-                    ("dip", angle_quantum),
-                    ("strike", angle_quantum),
-                ):
-                    quantised = data[f"{code}_{name}"]
-                    grids[f"{code}_{name}"] = np.where(
-                        quantised == fill, np.nan, quantised * quantum
-                    )
+            grids = {
+                str(code): SlabGrid(
+                    *(data[f"{code}_{name}"] for name in SlabGrid._fields[:5]),
+                    depth_quantum=depth_quantum,
+                    angle_quantum=angle_quantum,
+                )
+                for code in data["zones"]
+            }
         return cls(grids)
 
     def query(self, lat: float, lon: float, depth: float | None = None) -> SlabQuery:
@@ -222,11 +266,8 @@ class SlabModel:
         """
         best: SlabQuery | None = None
         for zone in self._zones:
-            query_lon = wrap_longitude(lon, zone.positive_lon)
-            if not (
-                zone.lat_bounds[0] <= lat <= zone.lat_bounds[1]
-                and zone.lon_bounds[0] <= query_lon <= zone.lon_bounds[1]
-            ):
+            query_lon = zone.wrap(lat, lon)
+            if query_lon is None:
                 continue
             slab_depth, dip, sin_strike, cos_strike = zone.interpolator(
                 [lat, query_lon]

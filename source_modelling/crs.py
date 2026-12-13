@@ -414,26 +414,29 @@ def true_to_grid_bearing(
     return float((true_bearing - grid_convergence(lat_lon, crs)) % 360)
 
 
-def wrap_longitude(lon: float, positive: bool) -> float:
-    """Wrap a longitude into the convention of a geographic grid.
+def wrap_longitude(lon: float, start: float) -> float:
+    """Wrap a longitude into the 360 degrees from ``start``.
+
+    Querying a geographic grid at ``wrap_longitude(lon, grid_lon[0])``
+    works whatever the longitude convention of the grid and of ``lon``.
 
     Parameters
     ----------
     lon : float
         Longitude in degrees, in any convention.
-    positive : bool
-        Wrap into 0..360 if True, else into -180..180.
+    start : float
+        Start of the range in degrees.
 
     Returns
     -------
     float
-        The wrapped longitude in degrees.
+        The longitude in degrees, in ``[start, start + 360)``.
 
     Examples
     --------
-    >>> wrap_longitude(-170.0, positive=True)
+    >>> wrap_longitude(-170.0, start=0.0)
     190.0
-    >>> wrap_longitude(190.0, positive=False)
+    >>> wrap_longitude(190.0, start=-180.0)
     -170.0
     """
-    return lon % 360.0 if positive else ((lon + 180.0) % 360.0) - 180.0
+    return start + (lon - start) % 360.0
