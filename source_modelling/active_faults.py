@@ -1,8 +1,7 @@
 """The GEM Global Active Faults Database (GAF-DB), a global fallback fault model.
 
 The package contains an adaptation of the harmonised GAF-DB (Styron and
-Pagani 2020), licensed CC BY-SA 4.0 (see
-``source_modelling/data/global/README.md``). It covers the active faults of
+Pagani 2020), licensed CC BY-SA 4.0 (see LICENCE). It covers the active faults of
 the world with uneven detail: most faults have a trace and a slip type, but
 many lack a recorded dip, rake or dip direction. Missing dips and rakes are
 filled in from the slip type, and the `ActiveFault.dip_imputed` and
@@ -42,6 +41,7 @@ import source_modelling
 ACTIVE_FAULTS_CRS = pyproj.CRS("OGC:CRS84")
 """WGS84 longitude and latitude, the CRS of the active fault traces."""
 
+# Licence: see "GEM Global Active Faults Database" in LICENCE.
 ACTIVE_FAULTS_FILE = (
     resources.files(source_modelling) / "data" / "global" / "gem_active_faults.npz"
 )

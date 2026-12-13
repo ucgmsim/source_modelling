@@ -140,12 +140,14 @@ class Region:
 
 
 REGIONS: dict[str, Region] = {
+    # Licence: see "New Zealand Community Fault Model" in LICENCE.
     "nz": Region(
         key="nz",
         name="New Zealand",
         fault_model_file="nz/NZ_CFM_v1_0.geojson",
         nodal_plane_model_file="nz/nodal_plane_model.json",
     ),
+    # Licence: see "GEM Global Active Faults Database" in LICENCE.
     "global": Region(
         key="global",
         name="Global (GEM Global Active Faults Database)",

@@ -62,6 +62,7 @@ SEISMOGENIC_ZONES = {
 }
 """Seismogenic zone (deep limit Sd and rake) of each Slab2 zone (Hayes et al. 2018, as tabulated in CatSep's ``seismogenic_depth.csv``). Puysegur is not in the table; its depth is 30 km and it takes CatSep's default rake."""
 
+# Licence: see "Slab2" in LICENCE.
 _DATA_FILE = resources.files(source_modelling) / "data" / "global" / "slab2.npz"
 
 FILL = np.iinfo(np.int16).min

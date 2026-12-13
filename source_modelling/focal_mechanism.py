@@ -114,6 +114,7 @@ NODAL_PLANE_FEATURE_NAMES = [
 """Names, in order, of the per-plane misfits used by the nodal plane model."""
 
 
+# Licence: see "CRUST1.0 depth to Moho" in LICENCE.
 _MOHO_FILE = resources.files(source_modelling) / "data" / "global" / "crust1_moho.npz"
 
 

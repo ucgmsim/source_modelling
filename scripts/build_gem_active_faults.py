@@ -8,7 +8,8 @@
 The GAF-DB (Styron and Pagani 2020;
 https://github.com/GEMScienceTools/gem-global-active-faults) is licensed
 CC BY-SA 4.0. The packaged file is an adaptation of its harmonised GeoJSON
-and carries the same licence (see ``source_modelling/data/global/README.md``).
+and carries the same licence (see "GEM Global Active Faults Database" in
+LICENCE).
 It was built from GAF-DB commit ``56816508ad92fd6846dad1163b1c8c01376a2cd1``::
 
     git clone https://github.com/GEMScienceTools/gem-global-active-faults.git
