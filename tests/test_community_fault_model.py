@@ -184,7 +184,6 @@ def test_load_community_fault_model_maps_properties(tmp_path: Path):
     assert fault.quality_code == 2
     assert fault.reference == "Somebody et al. 2020"
     assert fault.comments == "a comment"
-    # A file without a crs member is NZTM.
     assert fault.crs == community_fault_model.CFM_CRS
     # Strike 30 with dip direction SE (135) already dips to the right.
     np.testing.assert_allclose(np.asarray(fault.trace.coords), trace)
@@ -267,7 +266,7 @@ def test_load_community_fault_model_utm_without_domain(tmp_path: Path):
     assert fault.domain is None
     assert null_domain.domain is None
     # Strike 0 with dip direction E dips to the right, so the trace is kept.
-    np.testing.assert_allclose(np.asarray(fault.trace.coords), trace)
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace)
     strike = community_fault_model.line_segment_strike(trace[0], trace[1], fault.crs)
     # The chord bearing differs from the geodesic azimuth by about 0.001 degrees.
     assert min(strike, 360 - strike) == pytest.approx(0.0, abs=0.01)
@@ -286,12 +285,33 @@ def test_load_community_fault_model_reprojects_geographic_file(tmp_path: Path):
 
     (fault,) = community_fault_model.load_community_fault_model(cfm_ffp, UTM_19S)
     assert fault.crs == UTM_19S
-    np.testing.assert_allclose(np.asarray(fault.trace.coords), trace, atol=1e-6)
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace, abs=1e-6)
 
     with pytest.raises(ValueError, match="geographic CRS"):
         community_fault_model.load_community_fault_model(cfm_ffp)
     with pytest.raises(ValueError, match="projected CRS"):
         community_fault_model.load_community_fault_model(cfm_ffp, "EPSG:4326")
+
+
+def test_load_community_fault_model_without_crs_member(tmp_path: Path):
+    # RFC 7946: a file without a crs member is longitude and latitude.
+    trace = chile_trace()
+    to_wgs84 = pyproj.Transformer.from_crs(UTM_19S, "OGC:CRS84", always_xy=True)
+    lon, lat = to_wgs84.transform(trace[:, 0], trace[:, 1])
+    cfm_ffp = tmp_path / "rfc7946.geojson"
+    write_cfm(cfm_ffp, [(np.column_stack([lon, lat]), chile_properties())], crs=None)
+    (fault,) = community_fault_model.load_community_fault_model(cfm_ffp, UTM_19S)
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace, abs=1e-6)
+
+    # A projected file without a crs member is caught, not read as degrees.
+    nztm_ffp = tmp_path / "nztm_without_crs.geojson"
+    write_cfm(nztm_ffp, [(_trace_with_strike(30.0), cfm_properties())], crs=None)
+    with pytest.raises(ValueError, match="RFC 7946"):
+        community_fault_model.load_community_fault_model(nztm_ffp)
+    with pytest.raises(ValueError, match="not longitude and latitude"):
+        community_fault_model.load_community_fault_model(
+            nztm_ffp, community_fault_model.CFM_CRS
+        )
 
 
 def test_load_community_fault_model_rejects_non_metre_crs(tmp_path: Path):

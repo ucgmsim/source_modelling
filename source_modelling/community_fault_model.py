@@ -53,6 +53,10 @@ compared with. Traces are in (easting, northing) order. A fault model file
 of another region names its own CRS.
 """
 
+GEOJSON_DEFAULT_CRS = pyproj.CRS.from_user_input("OGC:CRS84")
+"""pyproj.CRS: The CRS of a GeoJSON file without a ``crs`` member, WGS84
+longitude and latitude (RFC 7946, section 4)."""
+
 
 class NodalPlane(NamedTuple):
     """Represents a nodal plane with strike, dip, and rake values."""
@@ -296,13 +300,12 @@ def _file_crs(fault_model: dict) -> pyproj.CRS:
     Returns
     -------
     pyproj.CRS
-        The CRS named by the ``crs`` member, or EPSG:2193 (`CFM_CRS`) if the
+        The CRS named by the ``crs`` member, or `GEOJSON_DEFAULT_CRS` if the
         file has none.
     """
     crs_member = fault_model.get("crs")
     if crs_member is None:
-        # Files without a CRS were read as NZTM before regions existed.
-        return CFM_CRS
+        return GEOJSON_DEFAULT_CRS
     return pyproj.CRS.from_user_input(crs_member["properties"]["name"])
 
 
@@ -328,8 +331,9 @@ def _target_crs(file_crs: pyproj.CRS, crs: pyproj.CRS | str | int | None) -> pyp
     """
     if crs is None and not file_crs.is_projected:
         raise ValueError(
-            f"The fault model file is in the geographic CRS {file_crs.name!r}."
-            " Pass a projected crs for the traces."
+            f"The fault model file is in the geographic CRS {file_crs.name!r}"
+            " (a file without a crs member is longitude and latitude, as"
+            " RFC 7946 says). Pass a projected crs for the traces."
         )
     target = validate_crs(file_crs if crs is None else crs)
     units = {axis.unit_name for axis in target.axis_info}
@@ -354,9 +358,8 @@ def load_community_fault_model(
         the attribute columns of the New Zealand CFM shapefile release as
         feature properties. ``Domain_No`` is optional. The CRS comes from
         the ``crs`` member of the file (for example
-        ``urn:ogc:def:crs:EPSG::2193``); a file without one is read as
-        EPSG:2193. A file in WGS84 longitude and latitude must say so, for
-        example with ``urn:ogc:def:crs:OGC:1.3:CRS84``.
+        ``urn:ogc:def:crs:EPSG::2193``); a file without one is WGS84
+        longitude and latitude (RFC 7946).
     crs : pyproj.CRS | str | int | None, optional
         The projected CRS to put the traces in, None to keep the CRS of the
         file. A file in a geographic CRS needs one.
@@ -371,7 +374,8 @@ def load_community_fault_model(
     ------
     ValueError
         If the CRS of the traces is not projected or its unit is not the
-        metre.
+        metre, or if a file in a geographic CRS has coordinates that are not
+        longitude and latitude.
     """
     with community_fault_model_ffp.open("r", encoding="utf-8") as fault_model_file:
         fault_model = json.load(fault_model_file)
@@ -387,6 +391,15 @@ def load_community_fault_model(
     def feature_trace(feature: dict) -> shapely.LineString:
         # GeoJSON stores (x, y): (easting, northing) or (lon, lat).
         points = np.array(feature["geometry"]["coordinates"], dtype=float)
+        if file_crs.is_geographic and (
+            np.any(np.abs(points[:, 0]) > 360.0) or np.any(np.abs(points[:, 1]) > 90.0)
+        ):
+            raise ValueError(
+                f"Fault {feature['properties']['Name']!r} has coordinates that are"
+                f" not longitude and latitude, but the file is in {file_crs.name!r}."
+                " Give a projected file a crs member, for example"
+                " urn:ogc:def:crs:EPSG::2193."
+            )
         if to_trace_crs is not None:
             points[:, 0], points[:, 1] = to_trace_crs.transform(
                 points[:, 0], points[:, 1]

@@ -44,12 +44,13 @@ def cfm_properties(**overrides: object) -> dict[str, object]:
 def write_cfm(
     path: Path,
     features: list[tuple[np.ndarray, dict[str, object]]],
-    crs: str | None = None,
-):
+    crs: str | None = "urn:ogc:def:crs:EPSG::2193",
+) -> None:
     """Write (x, y) traces and properties as a CFM-like GeoJSON file.
 
-    Without ``crs`` the file has no ``crs`` member and the traces are NZTM
-    (easting, northing).
+    The traces are NZTM (easting, northing) by default. With ``crs=None`` the
+    file has no ``crs`` member, which RFC 7946 reads as longitude and
+    latitude.
     """
     feature_collection: dict[str, object] = {
         "type": "FeatureCollection",

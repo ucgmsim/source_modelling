@@ -7,7 +7,7 @@ from tests.fault_models import chile_properties, chile_trace, write_cfm
 
 
 @pytest.fixture
-def isolated_regions(monkeypatch: pytest.MonkeyPatch):
+def isolated_regions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Undo regions registered by the test."""
     monkeypatch.setattr(regions, "REGIONS", dict(regions.REGIONS))
 
