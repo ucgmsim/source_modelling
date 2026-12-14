@@ -1,9 +1,11 @@
 import dataclasses
 
+import hypothesis.strategies as st
 import numpy as np
 import pyproj
 import pytest
 import shapely
+from hypothesis import given
 
 from source_modelling import (
     active_faults,
@@ -533,3 +535,117 @@ def test_misfit_difference_is_the_difference_of_plane_misfits():
         index.plane_misfits(lat, lon, depth, PLANE_1)
         - index.plane_misfits(lat, lon, depth, PLANE_2),
     )
+
+
+def test_classifier_load_with_fallback(classifier: focal_mechanism.CMTClassifier):
+    assert focal_mechanism.CMTClassifier.load("xx", fallback="nz") is classifier
+    with pytest.raises(KeyError, match="Unknown region 'xx'"):
+        focal_mechanism.CMTClassifier.load("xx")
+
+
+nodal_planes = st.builds(
+    NodalPlane,
+    strike=st.floats(0.0, 360.0),
+    dip=st.floats(0.0, 90.0),
+    rake=st.floats(-180.0, 180.0),
+)
+
+
+def assert_planes_of(
+    planes: tuple[NodalPlane, NodalPlane], plane: NodalPlane, tolerance: float
+) -> None:
+    for returned in planes:
+        assert focal_mechanism.kagan_angle(returned, plane) == pytest.approx(
+            0.0, abs=tolerance
+        )
+        assert 0.0 <= returned.strike < 360.0
+        assert 0.0 <= returned.dip <= 90.0
+        assert -180.0 <= returned.rake <= 180.0
+    # The planes are each other's auxiliary plane: the normal of one is the
+    # slip vector of the other, so the normals are orthogonal.
+    normal_1, normal_2 = (
+        focal_mechanism._plane_normal(returned.strike, returned.dip)
+        for returned in planes
+    )
+    assert normal_1 @ normal_2 == pytest.approx(0.0, abs=1e-6)
+    slip_1 = focal_mechanism._slip_vector(*planes[0])
+    assert abs(slip_1 @ normal_2) == pytest.approx(1.0, abs=1e-6)
+
+
+@given(plane=nodal_planes)
+def test_nodal_planes_from_tensor_inverts_moment_tensor(plane: NodalPlane):
+    planes = focal_mechanism.nodal_planes_from_tensor(
+        focal_mechanism.moment_tensor(plane)
+    )
+    assert_planes_of(planes, plane, tolerance=1e-4)
+
+
+@given(
+    plane=nodal_planes,
+    scale=st.floats(1e-3, 1e25),
+    isotropic=st.floats(-0.5, 0.5),
+)
+def test_nodal_planes_from_tensor_ignore_scale_and_isotropic_part(
+    plane: NodalPlane, scale: float, isotropic: float
+):
+    tensor = focal_mechanism.moment_tensor(plane)
+    expected = focal_mechanism.nodal_planes_from_tensor(tensor)
+    # Adding a multiple of the identity changes m_rr, m_tt and m_pp only.
+    perturbed = scale * (tensor + isotropic * np.array([1, 1, 1, 0, 0, 0]))
+    planes = focal_mechanism.nodal_planes_from_tensor(perturbed)
+    for returned, plane_expected in zip(planes, expected):
+        assert focal_mechanism.kagan_angle(returned, plane_expected) == pytest.approx(
+            0.0, abs=1e-4
+        )
+
+
+@given(plane=nodal_planes)
+def test_moment_tensor_is_a_unit_double_couple(plane: NodalPlane):
+    tensor = focal_mechanism._rtp_to_ned(focal_mechanism.moment_tensor(plane))
+    assert np.linalg.eigvalsh(tensor) == pytest.approx([-1.0, 0.0, 1.0], abs=1e-12)
+    assert focal_mechanism._ned_to_rtp(tensor) == pytest.approx(
+        focal_mechanism.moment_tensor(plane)
+    )
+
+
+@pytest.mark.parametrize(
+    "plane, expected",
+    [
+        # Vertical strike-slip on a north-south plane: m_ne = 1, m_tp = -1.
+        (NodalPlane(0.0, 90.0, 0.0), [0.0, 0.0, 0.0, 0.0, 0.0, -1.0]),
+        # 45 degree thrust striking north: compression east-west.
+        (NodalPlane(0.0, 45.0, 90.0), [1.0, 0.0, -1.0, 0.0, 0.0, 0.0]),
+    ],
+)
+def test_moment_tensor(plane: NodalPlane, expected: list[float]):
+    assert focal_mechanism.moment_tensor(plane) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "tensor, published",
+    [
+        # USGS W-phase solution of the 2015 Illapel earthquake (us20003k7a),
+        # published nodal planes 180/71/92 and 353/19/83.
+        (
+            [1.915e21, 3.5e19, -1.949e21, -3.6e19, -2.536e21, 1.19e20],
+            (NodalPlane(180.0, 71.0, 92.0), NodalPlane(353.0, 19.0, 83.0)),
+        ),
+        # 2003 Fiordland earthquake (PLANE_1 and PLANE_2) from its double couple.
+        (focal_mechanism.moment_tensor(PLANE_1) * 3.2e19, (PLANE_1, PLANE_2)),
+    ],
+)
+def test_nodal_planes_from_published_tensor(
+    tensor: list[float], published: tuple[NodalPlane, NodalPlane]
+):
+    planes = focal_mechanism.nodal_planes_from_tensor(tensor)
+    for plane in published:
+        assert_planes_of(planes, plane, tolerance=1.0)
+    # The returned planes are the published pair, in some order.
+    assert sorted(round(plane.strike) for plane in planes) == sorted(
+        round(plane.strike) for plane in published
+    )
+
+
+def test_nodal_planes_from_tensor_rejects_wrong_shape():
+    with pytest.raises(ValueError, match="six components"):
+        focal_mechanism.nodal_planes_from_tensor(np.eye(3))

@@ -113,3 +113,11 @@ def test_register_region_rejects_missing_file(tmp_path: Path, fault_model: Path)
     with pytest.raises(FileNotFoundError, match="missing.json"):
         regions.register_region(region)
     assert "xx" not in regions.list_regions()
+
+
+def test_unknown_region_with_fallback():
+    assert regions.get_region("xx", fallback="global") is regions.get_region("global")
+    # A known region ignores the fallback.
+    assert regions.get_region("NZ", fallback="global") is regions.get_region("nz")
+    with pytest.raises(KeyError, match="Unknown region 'yy'"):
+        regions.get_region("xx", fallback="yy")

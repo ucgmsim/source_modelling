@@ -17,7 +17,9 @@ variable.
 The package contains two regions. ``nz`` has the New Zealand CFM.
 ``global`` has the GEM Global Active Faults Database
 (`source_modelling.active_faults`), a fallback for places without a
-region of their own. To use data for another place, register a `Region`
+region of their own: ``get_region(key, fallback="global")`` and
+``CMTClassifier.load(key, fallback="global")`` use it for a key this
+package has no data for. To use data for another place, register a `Region`
 whose files are absolute paths with `register_region`, then pass its key
 to the loaders:
 
@@ -254,26 +256,38 @@ def register_region(region: Region, replace: bool = False) -> None:
     REGIONS[region.key] = region
 
 
-def get_region(region: str = DEFAULT_REGION) -> Region:
+def get_region(region: str = DEFAULT_REGION, fallback: str | None = None) -> Region:
     """Get a region by key.
 
     Parameters
     ----------
     region : str, optional
         The region key (case is ignored), ``"nz"`` by default.
+    fallback : str | None, optional
+        The key of the region to return if no region has the key ``region``,
+        for example ``"global"`` for a ``region_geo`` key this package has no
+        data for. None (the default) to raise instead.
 
     Returns
     -------
     Region
-        The region.
+        The region, or the fallback region.
 
     Raises
     ------
     KeyError
-        If no region has the key.
+        If no region has the key and there is no fallback, or no region has
+        the fallback key.
+
+    Examples
+    --------
+    >>> get_region("xx", fallback="global").key
+    'global'
     """
     key = region.lower()
     if key not in REGIONS:
+        if fallback is not None:
+            return get_region(fallback)
         raise KeyError(f"Unknown region {key!r}. Available: {sorted(REGIONS)}.")
     return REGIONS[key]
 
