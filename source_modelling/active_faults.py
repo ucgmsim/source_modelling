@@ -70,8 +70,8 @@ class ActiveFault:
     rake: float
     """Rake in degrees (Aki-Richards), NaN if unknown."""
 
-    dip_direction: float | None
-    """Azimuth of the dip direction in degrees, None if not recorded."""
+    dip_direction: float
+    """Azimuth of the dip direction in degrees, NaN if not recorded."""
 
     dip_imputed: bool
     """Whether the dip is the typical dip of the slip type rather than recorded."""
@@ -99,32 +99,21 @@ def load_active_faults(
         The faults, in database order.
     """
     with path.open("rb") as handle, np.load(handle) as data:
-        lon_lat = np.column_stack([data["lon"], data["lat"]]).astype(np.float64)
-        offsets = data["offsets"]
-        slip_types = data["slip_types"][data["slip_type"]]
-        return [
-            ActiveFault(
-                trace=shapely.LineString(lon_lat[start:end]),
-                catalog_id=str(catalog_id),
-                name=str(name),
-                slip_type=str(slip_type),
-                dip=float(dip),
-                rake=float(rake),
-                dip_direction=None if np.isnan(dip_direction) else float(dip_direction),
-                dip_imputed=bool(dip_imputed),
-                rake_imputed=bool(rake_imputed),
-            )
-            for start, end, catalog_id, name, slip_type, dip, rake, dip_direction, dip_imputed, rake_imputed in zip(
-                offsets[:-1],
-                offsets[1:],
-                data["catalog_id"],
-                data["name"],
-                slip_types,
-                data["dip"],
-                data["rake"],
-                data["dip_direction"],
-                data["dip_imputed"],
-                data["rake_imputed"],
-                strict=True,
-            )
-        ]
+        arrays = {key: data[key] for key in data}
+    lon_lat = np.column_stack([arrays["lon"], arrays["lat"]]).astype(np.float64)
+    offsets = arrays["offsets"]
+    slip_types = arrays["slip_types"][arrays["slip_type"]]
+    return [
+        ActiveFault(
+            trace=shapely.LineString(lon_lat[offsets[i] : offsets[i + 1]]),
+            catalog_id=str(arrays["catalog_id"][i]),
+            name=str(arrays["name"][i]),
+            slip_type=str(slip_types[i]),
+            dip=float(arrays["dip"][i]),
+            rake=float(arrays["rake"][i]),
+            dip_direction=float(arrays["dip_direction"][i]),
+            dip_imputed=bool(arrays["dip_imputed"][i]),
+            rake_imputed=bool(arrays["rake_imputed"][i]),
+        )
+        for i in range(len(offsets) - 1)
+    ]

@@ -52,10 +52,9 @@ def test_dips_and_rakes(faults: list[active_faults.ActiveFault]):
 
 
 def test_traces_dip_to_the_right(faults: list[active_faults.ActiveFault]):
-    oriented = [f for f in faults if f.dip_direction is not None]
+    oriented = [f for f in faults if np.isfinite(f.dip_direction)]
     assert len(oriented) > 3000
     for fault in oriented:
-        assert fault.dip_direction is not None
         misfit = (_initial_bearing(fault.trace) + 90.0 - fault.dip_direction) % 360.0
         assert min(misfit, 360.0 - misfit) <= 90.0 + 1e-6
 
@@ -82,6 +81,6 @@ def test_load_from_file(tmp_path: Path):
     assert first.slip_type == "Dextral"
     assert first.dip_direction == 180.0
     assert np.array(first.trace.coords).ravel() == pytest.approx([170, -42, 171, -42])
-    assert second.dip_direction is None
+    assert np.isnan(second.dip_direction)
     assert np.isnan(second.dip) and np.isnan(second.rake)
     assert len(second.trace.coords) == 3

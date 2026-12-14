@@ -395,7 +395,7 @@ def _active_fault(
         slip_type="Reverse",
         dip=dip,
         rake=rake,
-        dip_direction=None,
+        dip_direction=np.nan,
         dip_imputed=False,
         rake_imputed=False,
     )

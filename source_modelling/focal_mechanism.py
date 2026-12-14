@@ -270,7 +270,7 @@ EARTH_RADIUS_KM = 6371.0088
 def _fault_attributes(fault: CommunityFault | ActiveFault) -> tuple[float, float, bool]:
     """Preferred dip and rake (NaN if unknown) and whether the dip direction is known."""
     if isinstance(fault, ActiveFault):
-        return fault.dip, fault.rake, fault.dip_direction is not None
+        return fault.dip, fault.rake, bool(np.isfinite(fault.dip_direction))
     return fault.dip_range.pref, fault.rake_range.pref, fault.dip_dir is not None
 
 
