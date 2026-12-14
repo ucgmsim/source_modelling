@@ -75,9 +75,9 @@ def build_slab2(slab2_dir: Path, output: Path) -> None:
             for name in ("dep", "dip", "str")
         }
         depth = grids["dep"]
-        for grid in grids.values():
-            xr.testing.assert_equal(grid.x, depth.x)
-            xr.testing.assert_equal(grid.y, depth.y)
+        for name, grid in grids.items():
+            if not (grid.x.equals(depth.x) and grid.y.equals(depth.y)):
+                raise ValueError(f"The {zone} {name} grid is not on the depth grid.")
         arrays[f"{zone}_lat"] = depth.y.to_numpy()
         arrays[f"{zone}_lon"] = depth.x.to_numpy()
         # Slab2 depths are elevations (negative down).
