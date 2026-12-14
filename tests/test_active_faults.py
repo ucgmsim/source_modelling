@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import numpy as np
+import pyproj
 import pytest
 import shapely
 
@@ -13,10 +14,9 @@ def faults() -> list[active_faults.ActiveFault]:
 
 
 def _initial_bearing(trace: shapely.LineString) -> float:
-    (lon1, lat1), (lon2, lat2) = np.radians(np.array(trace.coords)[[0, -1]])
-    y = np.sin(lon2 - lon1) * np.cos(lat2)
-    x = np.cos(lat1) * np.sin(lat2) - np.sin(lat1) * np.cos(lat2) * np.cos(lon2 - lon1)
-    return float(np.degrees(np.arctan2(y, x)) % 360.0)
+    (lon1, lat1), (lon2, lat2) = np.array(trace.coords)[[0, -1]]
+    azimuth, _, _ = pyproj.Geod(ellps="WGS84").inv(lon1, lat1, lon2, lat2)
+    return azimuth % 360.0
 
 
 def test_packaged_faults(faults: list[active_faults.ActiveFault]):
