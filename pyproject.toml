@@ -1,10 +1,13 @@
 [build-system]
-requires = ["setuptools", "setuptools-scm", "setuptools-rust>=1.1.0"]
+# setuptools 77 reads the SPDX licence expression in project.license (PEP 639).
+requires = ["setuptools>=77", "setuptools-scm", "setuptools-rust>=1.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "source-modelling"
 authors = [{ name = "ucgmsim" }]
+license = "MIT AND CC-BY-4.0 AND CC-BY-SA-4.0"
+license-files = ["LICENCE"]
 description = "Source modelling library"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -164,6 +167,9 @@ cache-keys = [
 
 [tool.deptry]
 optional_dependencies_dev_groups = ["test", "types"]
+# scripts/evaluate_fault_model_transfer.py reuses the fitting code of its
+# sibling scripts/train_cmt_classifiers.py.
+known_first_party = ["train_cmt_classifiers"]
 
 [tool.deptry.per_rule_ignores]
 # scikit-learn is only needed to (re)train the CMT classifiers in scripts/,

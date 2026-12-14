@@ -28,7 +28,10 @@ remainder.
 The slab geometry (`source_modelling.slab2`) and the CRUST1.0 Moho are
 global. The fault model and the nodal plane weights belong to a region (see
 `source_modelling.regions`); the classifier loads the New Zealand region
-(``"nz"``) by default.
+(``"nz"``) by default. The ``"global"`` region scores the planes against
+the GEM Global Active Faults Database (`source_modelling.active_faults`)
+with weights fitted to it; it is less accurate than a regional CFM (about
+0.77 against 0.87 for New Zealand events in grouped cross-validation).
 
 Examples
 --------
@@ -49,8 +52,11 @@ from __future__ import annotations
 import functools
 import json
 import warnings
+from collections.abc import Sequence
 from enum import Enum
 from importlib import resources
+from importlib.resources.abc import Traversable
+from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
@@ -61,11 +67,11 @@ import shapely
 import source_modelling
 from qcore import geo
 from source_modelling import regions
+from source_modelling.active_faults import ActiveFault
 from source_modelling.community_fault_model import (
     CFM_CRS,
     CommunityFault,
     NodalPlane,
-    get_community_fault_model,
 )
 from source_modelling.crs import (
     check_same_crs,
@@ -109,6 +115,7 @@ NODAL_PLANE_FEATURE_NAMES = [
 """Names, in order, of the per-plane misfits used by the nodal plane model."""
 
 
+# Licence: see "CRUST1.0 depth to Moho" in LICENCE.
 _MOHO_FILE = resources.files(source_modelling) / "data" / "global" / "crust1_moho.npz"
 
 
@@ -257,18 +264,85 @@ class MohoModel:
         return float(self._interpolator([lat, wrap_longitude(lon, self._lon_start)])[0])
 
 
-class FaultSegmentIndex:
-    """Straight-line segments of the CFM fault traces with their attributes.
+EARTH_RADIUS_KM = 6371.0088
+"""Mean radius of the Earth (IUGG), for great-circle distances."""
 
-    Segments keep the orientation of their trace, which
-    `load_community_fault_model` sets so that the dip direction is
-    strike + 90 (the Aki-Richards convention). Points and distances are in
-    the projected CRS of the faults.
+
+def _fault_attributes(fault: CommunityFault | ActiveFault) -> tuple[float, float, bool]:
+    """Preferred dip and rake (NaN if unknown) and whether the dip direction is known."""
+    if isinstance(fault, ActiveFault):
+        return fault.dip, fault.rake, bool(np.isfinite(fault.dip_direction))
+    return fault.dip_range.pref, fault.rake_range.pref, fault.dip_dir is not None
+
+
+def _known_weighted_mean(
+    weights: npt.NDArray[np.float64], misfits: npt.NDArray[np.float64]
+) -> float:
+    """Weighted mean of the finite misfits, 0 if there are none.
+
+    The nodal plane model uses the difference of the two planes' misfits,
+    so the constant for no known values cancels and says nothing.
+    """
+    known = np.isfinite(misfits)
+    total = weights[known].sum()
+    return float(weights[known] @ misfits[known] / total) if total > 0 else 0.0
+
+
+def _unit_vectors(lon_lat: npt.NDArray) -> npt.NDArray[np.float64]:
+    """Unit vectors on the sphere of (longitude, latitude) points in degrees."""
+    lon, lat = np.radians(lon_lat[:, 0]), np.radians(lon_lat[:, 1])
+    return np.column_stack(
+        [np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)]
+    )
+
+
+def _angle_between(
+    a: npt.NDArray[np.float64], b: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Angle in radians between unit vectors, accurate for small angles."""
+    return np.arctan2(np.linalg.norm(np.cross(a, b), axis=-1), np.sum(a * b, axis=-1))
+
+
+def _great_circle_segment_distances(
+    point: npt.NDArray[np.float64],
+    start: npt.NDArray[np.float64],
+    end: npt.NDArray[np.float64],
+    normal: npt.NDArray[np.float64],
+    has_arc: npt.NDArray[np.bool_],
+) -> npt.NDArray[np.float64]:
+    """Great-circle distance in km from a unit vector to each minor arc from start to end.
+
+    The closest point of an arc is the foot of the perpendicular from the
+    point to the arc's great circle if that falls inside the arc, else the
+    nearer end point.
+    """
+    sin_offset = normal @ point
+    foot = point - sin_offset[:, None] * normal
+    inside = (
+        has_arc
+        & (np.einsum("ij,ij->i", np.cross(start, foot), normal) >= 0.0)
+        & (np.einsum("ij,ij->i", np.cross(foot, end), normal) >= 0.0)
+    )
+    to_end_points = np.minimum(_angle_between(point, start), _angle_between(point, end))
+    angle = np.where(
+        inside, np.arcsin(np.clip(np.abs(sin_offset), 0.0, 1.0)), to_end_points
+    )
+    return angle * EARTH_RADIUS_KM
+
+
+class FaultSegmentIndex:
+    """Straight-line segments of mapped fault traces with their attributes.
+
+    Segments keep the orientation of their trace, which the loaders set so
+    that the dip direction is strike + 90 (the Aki-Richards convention).
+    Points and distances are in the projected CRS of the faults. Faults in
+    a geographic CRS (such as the global `source_modelling.active_faults`)
+    are measured along great circles on a sphere instead.
 
     Parameters
     ----------
-    faults : list[CommunityFault]
-        Faults from the community fault model, all in one CRS.
+    faults : Sequence[CommunityFault | ActiveFault]
+        Faults to index, all in one CRS. A NaN dip or rake means unknown.
 
     Raises
     ------
@@ -276,54 +350,100 @@ class FaultSegmentIndex:
         If the faults do not all have the same CRS.
     """
 
-    def __init__(self, faults: list[CommunityFault]):
-        """Build the index from a list of community faults.
+    def __init__(self, faults: Sequence[CommunityFault | ActiveFault]):
+        """Build the index from a list of faults.
 
         Parameters
         ----------
-        faults : list[CommunityFault]
-            Faults from the community fault model, all in one CRS.
+        faults : Sequence[CommunityFault | ActiveFault]
+            Faults to index, all in one CRS. A NaN dip or rake means
+            unknown.
         """
         self.crs = check_same_crs(*faults) if faults else CFM_CRS
-        """The projected CRS of the segment points."""
+        """The CRS of the segment points."""
         coords, fault_index = shapely.get_coordinates(
             [fault.trace for fault in faults], return_index=True
         )
         same_fault = fault_index[:-1] == fault_index[1:]
         segment_fault = fault_index[:-1][same_fault]
         self.start = coords[:-1][same_fault]
-        """Segment start points in (easting, northing) in `crs`."""
+        """Segment start points in (easting, northing), or (longitude, latitude), in `crs`."""
         self.end = coords[1:][same_fault]
-        """Segment end points in (easting, northing) in `crs`."""
-        self.dip = np.array([f.dip_range.pref for f in faults], dtype=float)[
-            segment_fault
-        ]
-        """Preferred dip of the parent fault (degrees)."""
-        self.rake = np.array([f.rake_range.pref for f in faults], dtype=float)[
-            segment_fault
-        ]
-        """Preferred rake of the parent fault (degrees)."""
-        self.dip_known = np.array([f.dip_dir is not None for f in faults])[
-            segment_fault
-        ]
+        """Segment end points in (easting, northing), or (longitude, latitude), in `crs`."""
+        attributes = np.array(
+            [_fault_attributes(fault) for fault in faults], dtype=float
+        ).reshape(-1, 3)[segment_fault]
+        self.dip = attributes[:, 0]
+        """Preferred dip of the parent fault (degrees), NaN if unknown."""
+        self.rake = attributes[:, 1]
+        """Preferred rake of the parent fault (degrees), NaN if unknown."""
+        self.dip_known = attributes[:, 2].astype(bool)
         """Whether the parent fault has a recorded dip direction."""
 
-        start_wgs = projected_to_wgs_depth(self.start, self.crs)
-        end_wgs = projected_to_wgs_depth(self.end, self.crs)
+        if self.crs.is_geographic:
+            start_lon_lat, end_lon_lat = self.start, self.end
+            self._start_unit = _unit_vectors(self.start)
+            self._end_unit = _unit_vectors(self.end)
+            normal = np.cross(self._start_unit, self._end_unit)
+            normal_length = np.linalg.norm(normal, axis=1)
+            # Zero-length segments are measured from their end points only.
+            self._has_arc = normal_length > 1e-12
+            self._normal = normal / np.where(self._has_arc, normal_length, 1.0)[:, None]
+            midpoint = self._start_unit + self._end_unit
+            self._midpoint_unit = (
+                midpoint / np.maximum(np.linalg.norm(midpoint, axis=1), 1e-12)[:, None]
+            )
+            self._half_length = _angle_between(self._start_unit, self._end_unit) / 2
+        else:
+            start_lon_lat = projected_to_wgs_depth(self.start, self.crs)[:, ::-1]
+            end_lon_lat = projected_to_wgs_depth(self.end, self.crs)[:, ::-1]
         forward_azimuth, _, _ = pyproj.Geod(ellps="WGS84").inv(
-            start_wgs[:, 1], start_wgs[:, 0], end_wgs[:, 1], end_wgs[:, 0]
+            start_lon_lat[:, 0],
+            start_lon_lat[:, 1],
+            end_lon_lat[:, 0],
+            end_lon_lat[:, 1],
         )
         self.strike = np.asarray(forward_azimuth) % 360.0
         """Strike of each segment (degrees)."""
 
-    def _distances(self, point: npt.NDArray) -> npt.NDArray[np.float64]:
-        """Distance in km from an (easting, northing) point in `crs` to every segment."""
+    def _distances(
+        self, lat: float, lon: float, nearest: int, cutoff_km: float = 0.0
+    ) -> npt.NDArray[np.float64]:
+        """Distance in km from a point to every segment.
+
+        Segments in a geographic CRS that can be neither among the
+        ``nearest`` closest nor within ``cutoff_km`` get infinity: a
+        segment is within its half-length of its midpoint, which bounds
+        its distance without the exact calculation.
+        """
+        if self.crs.is_geographic:
+            point = _unit_vectors(np.array([[lon, lat]]))[0]
+            to_midpoint = np.arccos(np.clip(self._midpoint_unit @ point, -1.0, 1.0))
+            upper = to_midpoint + self._half_length
+            bound = max(
+                np.partition(upper, nearest - 1)[nearest - 1]
+                if len(upper) >= nearest
+                else np.inf,
+                cutoff_km / EARTH_RADIUS_KM,
+            )
+            # The tolerance covers the rounding of arccos near zero.
+            candidates = np.flatnonzero(to_midpoint - self._half_length <= bound + 1e-6)
+            distances = np.full(len(upper), np.inf)
+            distances[candidates] = _great_circle_segment_distances(
+                point,
+                self._start_unit[candidates],
+                self._end_unit[candidates],
+                self._normal[candidates],
+                self._has_arc[candidates],
+            )
+            return distances
+        point = wgs_depth_to_projected(np.array([lat, lon]), self.crs)[:2]
         direction = self.end - self.start
-        offset = point[:2] - self.start
+        offset = point - self.start
         length_sq = np.maximum(np.einsum("ij,ij->i", direction, direction), 1e-9)
         t = np.clip(np.einsum("ij,ij->i", offset, direction) / length_sq, 0.0, 1.0)
         projection = self.start + t[:, None] * direction
-        return np.linalg.norm(point[:2] - projection, axis=1) / 1000.0
+        return np.linalg.norm(point - projection, axis=1) / 1000.0
 
     def plane_misfits(
         self, lat: float, lon: float, depth: float, plane: NodalPlane
@@ -347,18 +467,78 @@ class FaultSegmentIndex:
             Misfits in `NODAL_PLANE_FEATURE_NAMES` order. Smaller values mean
             a better match.
         """
-        distances = self._distances(
-            wgs_depth_to_projected(np.array([lat, lon]), self.crs)
-        )
+        return self._plane_misfits(self._neighbours(lat, lon), lat, lon, depth, plane)
+
+    def misfit_difference(
+        self,
+        lat: float,
+        lon: float,
+        depth: float,
+        plane_1: NodalPlane,
+        plane_2: NodalPlane,
+    ) -> npt.NDArray[np.float64]:
+        """Misfits of one nodal plane minus those of the other.
+
+        Equal to ``plane_misfits(..., plane_1) - plane_misfits(..., plane_2)``,
+        with one search for the faults nearest the centroid.
+
+        Parameters
+        ----------
+        lat : float
+            Centroid latitude in degrees.
+        lon : float
+            Centroid longitude in degrees.
+        depth : float
+            Centroid depth in km.
+        plane_1 : NodalPlane
+            The first nodal plane.
+        plane_2 : NodalPlane
+            The second nodal plane.
+
+        Returns
+        -------
+        npt.NDArray[np.float64]
+            Misfit differences in `NODAL_PLANE_FEATURE_NAMES` order.
+        """
+        neighbours = self._neighbours(lat, lon)
+        return self._plane_misfits(
+            neighbours, lat, lon, depth, plane_1
+        ) - self._plane_misfits(neighbours, lat, lon, depth, plane_2)
+
+    def _neighbours(
+        self, lat: float, lon: float
+    ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]]:
+        """The `FAULT_NEIGHBOURS` segments nearest a point and their weights."""
+        distances = self._distances(lat, lon, FAULT_NEIGHBOURS)
         nearest = np.argsort(distances)[:FAULT_NEIGHBOURS]
         weights = 1.0 / (distances[nearest] + 2.0)
-        weights /= weights.sum()
+        return nearest, weights / weights.sum()
 
-        unoriented = _angular_difference(self.strike, plane.strike, 180.0)
+    def _strike_misfits(
+        self, segments: npt.NDArray[np.intp], plane: NodalPlane
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Unoriented and oriented strike misfits of a plane against some segments."""
+        strike = self.strike[segments]
+        unoriented = _angular_difference(strike, plane.strike, 180.0)
         # Faults with unknown dip direction only constrain the unoriented strike.
         oriented = np.where(
-            self.dip_known, _angular_difference(self.strike, plane.strike), unoriented
+            self.dip_known[segments],
+            _angular_difference(strike, plane.strike),
+            unoriented,
         )
+        return unoriented, oriented
+
+    def _plane_misfits(
+        self,
+        neighbours: tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]],
+        lat: float,
+        lon: float,
+        depth: float,
+        plane: NodalPlane,
+    ) -> npt.NDArray[np.float64]:
+        """`plane_misfits` given the centroid's `_neighbours`."""
+        nearest, weights = neighbours
+        unoriented, oriented = self._strike_misfits(nearest, plane)
 
         # Project the plane up-dip to the surface and find the nearest
         # similarly striking trace.
@@ -369,7 +549,13 @@ class FaultSegmentIndex:
             (plane.strike - 90.0) % 360.0,
         )
         surface_distances = self._distances(
-            wgs_depth_to_projected(np.array([surface_lat, surface_lon]), self.crs)
+            surface_lat, surface_lon, 1, MAX_DISTANCE_KM
+        )
+        # Only segments with a finite distance can match.
+        candidates = np.flatnonzero(np.isfinite(surface_distances))
+        surface_distances = surface_distances[candidates]
+        candidate_unoriented, candidate_oriented = self._strike_misfits(
+            candidates, plane
         )
 
         def projected_distance(strike_misfit: npt.NDArray[np.float64]) -> float:
@@ -378,12 +564,14 @@ class FaultSegmentIndex:
 
         return np.array(
             [
-                weights @ unoriented[nearest],
-                weights @ oriented[nearest],
-                weights @ np.abs(self.dip[nearest] - plane.dip),
-                weights @ _angular_difference(self.rake[nearest], plane.rake),
-                projected_distance(unoriented),
-                projected_distance(oriented),
+                weights @ unoriented,
+                weights @ oriented,
+                _known_weighted_mean(weights, np.abs(self.dip[nearest] - plane.dip)),
+                _known_weighted_mean(
+                    weights, _angular_difference(self.rake[nearest], plane.rake)
+                ),
+                projected_distance(candidate_unoriented),
+                projected_distance(candidate_oriented),
             ]
         )
 
@@ -568,29 +756,44 @@ class CMTClassifier:
 
     @classmethod
     def from_faults(
-        cls, faults: list[CommunityFault], region: str = regions.DEFAULT_REGION
+        cls,
+        faults: Sequence[CommunityFault | ActiveFault],
+        nodal_plane_model_file: Path | Traversable,
     ) -> CMTClassifier:
-        """Build the classifier for a list of faults with the model of a region.
+        """Build the classifier for a list of faults and a nodal plane model.
+
+        The weights must suit the fault model: the New Zealand weights are
+        overconfident with the GAF-DB. Take the file from the region the
+        faults belong to, for example
+        ``regions.get_region("global").nodal_plane_model_path`` for
+        `source_modelling.active_faults.load_active_faults`.
 
         Parameters
         ----------
-        faults : list[CommunityFault]
+        faults : Sequence[CommunityFault | ActiveFault]
             Faults to index.
-        region : str, optional
-            The region key (see `source_modelling.regions`) of the nodal
-            plane model, ``"nz"`` by default. The slab and Moho grids are
-            global.
+        nodal_plane_model_file : Path | Traversable
+            JSON nodal plane model (weights and depth temperature). The slab
+            and Moho grids are global.
 
         Returns
         -------
         CMTClassifier
             The classifier.
+
+        Raises
+        ------
+        ValueError
+            If the nodal plane model has other features than
+            `NODAL_PLANE_FEATURE_NAMES`.
         """
-        region_data = regions.get_region(region)
-        with region_data.nodal_plane_model_path.open("r") as handle:
+        with nodal_plane_model_file.open("r") as handle:
             model = json.load(handle)
         if model["feature_names"] != NODAL_PLANE_FEATURE_NAMES:
-            raise ValueError("Packaged nodal plane model does not match the features.")
+            raise ValueError(
+                f"Nodal plane model {nodal_plane_model_file} does not match the"
+                " features."
+            )
         return cls(
             FaultSegmentIndex(faults),
             SlabModel.load(),
@@ -621,7 +824,7 @@ class CMTClassifier:
     @functools.cache
     def _load_region(cls, region: regions.Region) -> CMTClassifier:
         """Load the classifier of a region (cached per class and region)."""
-        return cls.from_faults(get_community_fault_model(region.key), region.key)
+        return cls.from_faults(region.load_faults(), region.nodal_plane_model_path)
 
     def nodal_plane_contributions(
         self,
@@ -648,9 +851,9 @@ class CMTClassifier:
             temperature; they sum to the log-odds.
         """
         lat, lon, depth = _parse_centroid(centroid)
-        difference = self.segments.plane_misfits(
-            lat, lon, depth, nodal_plane_1
-        ) - self.segments.plane_misfits(lat, lon, depth, nodal_plane_2)
+        difference = self.segments.misfit_difference(
+            lat, lon, depth, nodal_plane_1, nodal_plane_2
+        )
         temperature = depth_temperature(
             depth, self.temperature_scale, self.temperature_depth_rate
         )
