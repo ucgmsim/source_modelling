@@ -193,7 +193,7 @@ def test_tectonic_type(classifier: focal_mechanism.CMTClassifier):
     ) == classifier.tectonic_type_probabilities(CENTROID, PLANE_2, PLANE_1)
 
     # Thrusting on the Hikurangi interface beneath Wellington.
-    slab = classifier.slab_model.query(-41.3, 174.8)
+    slab = classifier.slab_model.query(-41.3, 174.8, 20.0)
     on_interface = np.array([-41.3, 174.8, slab.depth])
     thrust = NodalPlane(slab.strike, slab.dip, 95.0)
     assert classifier.tectonic_type(on_interface, thrust) == TectonicType.INTERFACE
@@ -334,7 +334,7 @@ def test_classifier_for_registered_region(chile_region: regions.Region):
     assert classifier is focal_mechanism.CMTClassifier.load("cl")
     assert classifier.segments.crs == UTM_19S
     # The slab and Moho are global, so a region needs neither.
-    slab = classifier.slab_model.query(*SANTIAGO)
+    slab = classifier.slab_model.query(*SANTIAGO, 20.0)
     assert slab.zone == "sam"
     assert slab.seismogenic_zone == slab2.SEISMOGENIC_ZONES["sam"]
     assert 60 < slab.depth < 100

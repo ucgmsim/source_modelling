@@ -184,8 +184,8 @@ class SlabModel:
 
     The grids of each Slab2 zone are interpolated bilinearly. Strike is
     interpolated as a unit vector to avoid wraparound. Where the footprints
-    of several zones overlap, a query with a depth takes the zone whose
-    surface is closest in depth, as CatSep does. A zone's grids are decoded
+    of several zones overlap, a query takes the zone whose surface is
+    closest to the event depth, as CatSep does. A zone's grids are decoded
     and interpolated only when a query first falls inside its bounds.
 
     Parameters
@@ -245,7 +245,7 @@ class SlabModel:
             }
         return cls(grids)
 
-    def query(self, lat: float, lon: float, depth: float | None = None) -> SlabQuery:
+    def query(self, lat: float, lon: float, depth: float) -> SlabQuery:
         """Slab surface depth, dip and strike beneath a location.
 
         Parameters
@@ -254,10 +254,9 @@ class SlabModel:
             Latitude in degrees.
         lon : float
             Longitude in degrees (either -180..180 or 0..360).
-        depth : float | None, optional
+        depth : float
             Depth of the event in km. Where slab footprints overlap, the
-            zone whose surface is closest to this depth is used. Without
-            it, the first zone in alphabetical order is used.
+            zone whose surface is closest to this depth is used.
 
         Returns
         -------
@@ -282,8 +281,6 @@ class SlabModel:
                 zone.seismogenic_zone,
                 zone.code,
             )
-            if depth is None:
-                return candidate
             if best is None or abs(candidate.depth - depth) < abs(best.depth - depth):
                 best = candidate
         return best or SlabQuery(float("nan"), float("nan"), float("nan"))
