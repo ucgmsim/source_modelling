@@ -21,6 +21,16 @@ Run with the ``ml`` dependency group and a directory of SRCMOD ``.fsp``
 files::
 
     uv run --group ml scripts/evaluate_fault_model_transfer.py ~/srcmod/fsp
+
+The packaged global weights were fitted to SRCMOD (Mai and Thingbaijam
+2014; http://equake-rc.info/srcmod/), the FSP files of the distribution of
+2 December 2024: 472 models (the catalogue lists 473).
+
+References
+----------
+.. [0] Mai, P. M., & Thingbaijam, K. K. S. (2014). SRCMOD: An online
+   database of finite-fault rupture models. Seismological Research Letters,
+   85(6), 1348–1357. https://doi.org/10.1785/0220140077
 """
 
 import argparse
