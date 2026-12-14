@@ -33,6 +33,10 @@ the GEM Global Active Faults Database (`source_modelling.active_faults`)
 with weights fitted to it; it is less accurate than a regional CFM (about
 0.77 against 0.87 for New Zealand events in grouped cross-validation).
 
+`nodal_planes_from_tensor` gives the nodal planes of a moment tensor's best
+double couple, for catalogues that publish only the tensor components (in
+the Harvard/GCMT convention), and `moment_tensor` is its inverse.
+
 Examples
 --------
 >>> from source_modelling import focal_mechanism
@@ -167,6 +171,154 @@ def _principal_axes(plane: NodalPlane) -> npt.NDArray[np.float64]:
     t_axis = (normal + slip) / np.sqrt(2.0)
     p_axis = (normal - slip) / np.sqrt(2.0)
     return np.stack([t_axis, p_axis, np.cross(t_axis, p_axis)])
+
+
+MOMENT_TENSOR_COMPONENTS = ("mrr", "mtt", "mpp", "mrt", "mrp", "mtp")
+"""The order of the six moment tensor components that `moment_tensor` returns
+and `nodal_planes_from_tensor` takes: the Harvard/GCMT convention in (r, t, p)
+= (up, south, east) coordinates, which GCMT and USGS publish."""
+
+
+def _ned_to_rtp(tensor: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """The six (up, south, east) components of a (north, east, down) tensor.
+
+    The components are in `MOMENT_TENSOR_COMPONENTS` order (Aki & Richards box 4.4).
+    """
+    return np.array(
+        [
+            tensor[2, 2],
+            tensor[0, 0],
+            tensor[1, 1],
+            tensor[0, 2],
+            -tensor[1, 2],
+            -tensor[0, 1],
+        ]
+    )
+
+
+def _rtp_to_ned(components: npt.ArrayLike) -> npt.NDArray[np.float64]:
+    """The (north, east, down) tensor of six (up, south, east) components.
+
+    The inverse of `_ned_to_rtp`.
+    """
+    m_rr, m_tt, m_pp, m_rt, m_rp, m_tp = np.asarray(components, dtype=float)
+    return np.array(
+        [
+            [m_tt, -m_tp, m_rt],
+            [-m_tp, m_pp, -m_rp],
+            [m_rt, -m_rp, m_rr],
+        ]
+    )
+
+
+def _plane_from_normal_and_slip(
+    normal: npt.NDArray[np.float64], slip: npt.NDArray[np.float64]
+) -> NodalPlane:
+    """The nodal plane with a unit normal and slip vector in (north, east, down) coordinates.
+
+    The inverse of `_plane_normal` and `_slip_vector`: the normal is flipped
+    to point up (from the footwall into the hanging wall), together with the
+    slip, so that the strike follows the right-hand rule.
+    """
+    if normal[2] > 0:
+        normal, slip = -normal, -slip
+    dip = np.arccos(np.clip(-normal[2], -1.0, 1.0))
+    strike = np.arctan2(-normal[0], normal[1])
+    along_strike = np.array([np.cos(strike), np.sin(strike), 0.0])
+    # The up-dip direction in the plane, as in `_slip_vector`. The rake comes
+    # from both in-plane components, so a horizontal plane has no division by
+    # sin(dip).
+    up_dip = np.cross(normal, along_strike)
+    rake = np.arctan2(slip @ up_dip, slip @ along_strike)
+    # A tiny negative strike rounds to 360 under one modulo; the second maps it to 0.
+    return NodalPlane(
+        float(np.degrees(strike) % 360.0 % 360.0),
+        float(np.degrees(dip)),
+        float(np.degrees(rake)),
+    )
+
+
+def moment_tensor(plane: NodalPlane) -> npt.NDArray[np.float64]:
+    """The unit double-couple moment tensor of a nodal plane.
+
+    The tensor is :math:`\\mathbf{n}\\mathbf{s}^T + \\mathbf{s}\\mathbf{n}^T`
+    for the plane normal :math:`\\mathbf{n}` and slip vector
+    :math:`\\mathbf{s}` (Aki & Richards 2002, box 4.4), with scalar moment 1.
+    Multiply by the scalar moment (N m) for a physical tensor. Either nodal
+    plane of a mechanism gives the same tensor.
+
+    Parameters
+    ----------
+    plane : NodalPlane
+        A nodal plane (degrees, Aki & Richards convention).
+
+    Returns
+    -------
+    npt.NDArray[np.float64]
+        The six components ``(m_rr, m_tt, m_pp, m_rt, m_rp, m_tp)`` in
+        (r, t, p) = (up, south, east) coordinates, the Harvard/GCMT
+        convention (see `MOMENT_TENSOR_COMPONENTS`). In (north, east, down)
+        coordinates, m_nn = m_tt, m_ee = m_pp, m_dd = m_rr, m_nd = m_rt,
+        m_ed = -m_rp and m_ne = -m_tp.
+    """
+    normal = _plane_normal(plane.strike, plane.dip)
+    slip = _slip_vector(plane.strike, plane.dip, plane.rake)
+    return _ned_to_rtp(np.outer(normal, slip) + np.outer(slip, normal))
+
+
+def nodal_planes_from_tensor(
+    tensor: npt.ArrayLike,
+) -> tuple[NodalPlane, NodalPlane]:
+    """The nodal planes of the best double couple of a moment tensor.
+
+    The planes bisect the tension (T) and pressure (P) axes, the
+    eigenvectors of the largest and smallest eigenvalues (Jost & Herrmann
+    1989), so the isotropic part, the CLVD part and the scale of the tensor
+    do not change them. The inverse of `moment_tensor`.
+
+    Parameters
+    ----------
+    tensor : npt.ArrayLike
+        The six components ``(m_rr, m_tt, m_pp, m_rt, m_rp, m_tp)`` in
+        (r, t, p) = (up, south, east) coordinates, the Harvard/GCMT
+        convention that GCMT and USGS publish (see
+        `MOMENT_TENSOR_COMPONENTS`). Any units.
+
+    Returns
+    -------
+    tuple[NodalPlane, NodalPlane]
+        The two nodal planes in degrees: strike in [0, 360), dip in [0, 90]
+        and rake in [-180, 180]. The first has normal (T + P) / sqrt(2), the
+        second (T - P) / sqrt(2); neither is singled out as the fault plane.
+
+    Raises
+    ------
+    ValueError
+        If the tensor does not have six components.
+
+    Examples
+    --------
+    >>> # USGS W-phase solution of the 2015 Illapel earthquake (us20003k7a).
+    >>> plane_1, plane_2 = nodal_planes_from_tensor(
+    ...     [1.915e21, 3.5e19, -1.949e21, -3.6e19, -2.536e21, 1.19e20]
+    ... )
+    >>> [round(angle) for angle in plane_1], [round(angle) for angle in plane_2]
+    ([353, 19, 83], [180, 71, 92])
+    """
+    components = np.asarray(tensor, dtype=float)
+    if components.shape != (6,):
+        raise ValueError(
+            f"A moment tensor has six components {MOMENT_TENSOR_COMPONENTS},"
+            f" not shape {components.shape}."
+        )
+    _, eigenvectors = np.linalg.eigh(_rtp_to_ned(components))
+    p_axis, t_axis = eigenvectors[:, 0], eigenvectors[:, 2]
+    normal = (t_axis + p_axis) / np.sqrt(2.0)
+    slip = (t_axis - p_axis) / np.sqrt(2.0)
+    return (
+        _plane_from_normal_and_slip(normal, slip),
+        _plane_from_normal_and_slip(slip, normal),
+    )
 
 
 def kagan_angle(plane_a: NodalPlane, plane_b: NodalPlane) -> float:
@@ -804,7 +956,9 @@ class CMTClassifier:
         )
 
     @classmethod
-    def load(cls, region: str = regions.DEFAULT_REGION) -> CMTClassifier:
+    def load(
+        cls, region: str = regions.DEFAULT_REGION, fallback: str | None = None
+    ) -> CMTClassifier:
         """Load the classifier with the fault model and nodal plane model of a region.
 
         Parameters
@@ -812,13 +966,17 @@ class CMTClassifier:
         region : str, optional
             The region key (see `source_modelling.regions`), ``"nz"`` by
             default.
+        fallback : str | None, optional
+            The key of the region to load if no region has the key
+            ``region``, for example ``"global"``. None (the default) to
+            raise instead (see `source_modelling.regions.get_region`).
 
         Returns
         -------
         CMTClassifier
             The loaded classifier (cached per region).
         """
-        return cls._load_region(regions.get_region(region))
+        return cls._load_region(regions.get_region(region, fallback))
 
     @classmethod
     @functools.cache
