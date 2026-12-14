@@ -1,13 +1,20 @@
-import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyproj
 import pytest
 
-from source_modelling import community_fault_model
+from source_modelling import community_fault_model, regions
 from source_modelling.community_fault_model import MovementSense, NodalPlane
+from tests.fault_models import (
+    UTM_19S,
+    cfm_properties,
+    chile_properties,
+    chile_trace,
+    write_cfm,
+)
 
 
 def test_can_load_community_fault_model():
@@ -111,60 +118,6 @@ def test_most_likely_nodal_plane():
     assert correct >= 305
 
 
-def _cfm_properties(**overrides: object) -> dict[str, object]:
-    properties: dict[str, object] = {
-        "Name": "Test Fault",
-        "Fault_stat": "A-US",
-        "Domain_No": 18,
-        "Dip_pref": 60,
-        "Dip_min": 45.0,
-        "Dip_max": 75.0,
-        "Dip_dir": "SE",
-        "Dom_sense": "dextral",
-        "Sub_sense": "reverse",
-        "Rake_pref": 160,
-        "Rake_minus": 140,
-        "Rake_plus": 180,
-        "SR_pref": 1.5,
-        "SR_min": 0.5,
-        "SR_max": 2.5,
-        "SRT_pref": "12",
-        "SRT_gen": "1,000s yrs",
-        "UpdDth_prf": 1.0,
-        "UpdDth_min": 0.5,
-        "UpdDth_max": 2.0,
-        "Depth_Dfc": 14.5,
-        "Method_Dfc": 3,
-        "Depth_D90": 12.25,
-        "Method_D90": 2.0,
-        "QualCode": 2,
-        "References": "Somebody et al. 2020",
-        "Comments": "a comment",
-    }
-    properties.update(overrides)
-    return properties
-
-
-def _write_cfm(path: Path, features: list[tuple[np.ndarray, dict[str, object]]]):
-    """Write NZTM (easting, northing) traces and properties as a CFM-like GeoJSON file."""
-    feature_collection = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "geometry": {
-                    "type": "LineString",
-                    # GeoJSON stores (x=easting, y=northing).
-                    "coordinates": trace.tolist(),
-                },
-                "properties": properties,
-            }
-            for trace, properties in features
-        ],
-    }
-    path.write_text(json.dumps(feature_collection), encoding="utf-8")
-
-
 def _trace_with_strike(target_strike: float) -> np.ndarray:
     """Return a 10 km NZTM (easting, northing) trace whose strike is target_strike."""
     start = np.array([1_570_000.0, 5_180_000.0])
@@ -186,13 +139,13 @@ def _trace_with_strike(target_strike: float) -> np.ndarray:
 def test_load_community_fault_model_maps_properties(tmp_path: Path):
     trace = _trace_with_strike(30.0)
     cfm_ffp = tmp_path / "cfm.geojson"
-    _write_cfm(
+    write_cfm(
         cfm_ffp,
         [
-            (trace, _cfm_properties()),
+            (trace, cfm_properties()),
             (
                 trace,
-                _cfm_properties(
+                cfm_properties(
                     Name="Other Fault",
                     Fault_stat="N-PS",
                     Domain_No=5,
@@ -231,6 +184,7 @@ def test_load_community_fault_model_maps_properties(tmp_path: Path):
     assert fault.quality_code == 2
     assert fault.reference == "Somebody et al. 2020"
     assert fault.comments == "a comment"
+    assert fault.crs == community_fault_model.CFM_CRS
     # Strike 30 with dip direction SE (135) already dips to the right.
     np.testing.assert_allclose(np.asarray(fault.trace.coords), trace)
 
@@ -263,7 +217,7 @@ def test_load_community_fault_model_trace_orientation_boundary(
 ):
     trace = _trace_with_strike(strike)
     cfm_ffp = tmp_path / "cfm.geojson"
-    _write_cfm(cfm_ffp, [(trace, _cfm_properties(Dip_dir="N"))])
+    write_cfm(cfm_ffp, [(trace, cfm_properties(Dip_dir="N"))])
     (fault,) = community_fault_model.load_community_fault_model(cfm_ffp)
     expected = trace[::-1] if reversed_ else trace
     np.testing.assert_allclose(np.asarray(fault.trace.coords), expected)
@@ -287,3 +241,96 @@ def test_community_fault_model_as_geodataframe_without_geopandas(
     assert excinfo.value.__notes__ == [
         "GeoPandas can be installed using the optional dependency group geopandas, pip install source-modelling[geopandas]."
     ]
+
+
+def test_get_community_fault_model_region_key():
+    model = community_fault_model.get_community_fault_model("nz")
+    assert len(model) == 880
+    assert all(fault.crs == community_fault_model.CFM_CRS for fault in model)
+    assert all(fault.domain is not None for fault in model)
+    with pytest.raises(KeyError, match="Unknown region 'xx'"):
+        community_fault_model.get_community_fault_model("xx")
+
+
+def test_load_community_fault_model_utm_without_domain(tmp_path: Path):
+    trace = chile_trace()
+    cfm_ffp = tmp_path / "chile.geojson"
+    write_cfm(
+        cfm_ffp,
+        [(trace, chile_properties()), (trace, cfm_properties(Domain_No=None))],
+        crs="urn:ogc:def:crs:EPSG::32719",
+    )
+    fault, null_domain = community_fault_model.load_community_fault_model(cfm_ffp)
+
+    assert fault.crs == UTM_19S
+    assert fault.domain is None
+    assert null_domain.domain is None
+    # Strike 0 with dip direction E dips to the right, so the trace is kept.
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace)
+    strike = community_fault_model.line_segment_strike(trace[0], trace[1], fault.crs)
+    # The chord bearing differs from the geodesic azimuth by about 0.001 degrees.
+    assert min(strike, 360 - strike) == pytest.approx(0.0, abs=0.01)
+
+
+def test_load_community_fault_model_reprojects_geographic_file(tmp_path: Path):
+    trace = chile_trace()
+    to_wgs84 = pyproj.Transformer.from_crs(UTM_19S, "OGC:CRS84", always_xy=True)
+    lon, lat = to_wgs84.transform(trace[:, 0], trace[:, 1])
+    cfm_ffp = tmp_path / "chile_lon_lat.geojson"
+    write_cfm(
+        cfm_ffp,
+        [(np.column_stack([lon, lat]), chile_properties())],
+        crs="urn:ogc:def:crs:OGC:1.3:CRS84",
+    )
+
+    (fault,) = community_fault_model.load_community_fault_model(cfm_ffp, UTM_19S)
+    assert fault.crs == UTM_19S
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace, abs=1e-6)
+
+    with pytest.raises(ValueError, match="geographic CRS"):
+        community_fault_model.load_community_fault_model(cfm_ffp)
+    with pytest.raises(ValueError, match="projected CRS"):
+        community_fault_model.load_community_fault_model(cfm_ffp, "EPSG:4326")
+
+
+def test_load_community_fault_model_without_crs_member(tmp_path: Path):
+    # RFC 7946: a file without a crs member is longitude and latitude.
+    trace = chile_trace()
+    to_wgs84 = pyproj.Transformer.from_crs(UTM_19S, "OGC:CRS84", always_xy=True)
+    lon, lat = to_wgs84.transform(trace[:, 0], trace[:, 1])
+    cfm_ffp = tmp_path / "rfc7946.geojson"
+    write_cfm(cfm_ffp, [(np.column_stack([lon, lat]), chile_properties())], crs=None)
+    (fault,) = community_fault_model.load_community_fault_model(cfm_ffp, UTM_19S)
+    assert np.asarray(fault.trace.coords) == pytest.approx(trace, abs=1e-6)
+
+    # A projected file without a crs member is caught, not read as degrees.
+    nztm_ffp = tmp_path / "nztm_without_crs.geojson"
+    write_cfm(nztm_ffp, [(_trace_with_strike(30.0), cfm_properties())], crs=None)
+    with pytest.raises(ValueError, match="RFC 7946"):
+        community_fault_model.load_community_fault_model(nztm_ffp)
+    with pytest.raises(ValueError, match="not longitude and latitude"):
+        community_fault_model.load_community_fault_model(
+            nztm_ffp, community_fault_model.CFM_CRS
+        )
+
+
+def test_load_community_fault_model_rejects_non_metre_crs(tmp_path: Path):
+    cfm_ffp = tmp_path / "feet.geojson"
+    # NAD83 / California zone 3 (ftUS).
+    write_cfm(
+        cfm_ffp,
+        [(np.array([[6e6, 2e6], [6e6, 2.03e6]]), chile_properties())],
+        crs="urn:ogc:def:crs:EPSG::2227",
+    )
+    with pytest.raises(ValueError, match="metre units"):
+        community_fault_model.load_community_fault_model(cfm_ffp)
+
+
+def test_community_fault_model_of_registered_region(chile_region: regions.Region):
+    (fault,) = community_fault_model.get_community_fault_model("cl")
+    assert fault.crs == UTM_19S
+    gdf = community_fault_model.community_fault_model_as_geodataframe("cl")
+    assert gdf.crs == UTM_19S
+    assert list(gdf.index) == ["Test Fault"]
+    assert "crs" not in gdf.columns
+    assert gdf.loc["Test Fault", "domain"] is None

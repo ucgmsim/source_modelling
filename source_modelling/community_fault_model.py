@@ -1,9 +1,11 @@
-"""This module provides classes and functions for the New Zealand Community Fault Model.
+"""This module provides classes and functions for community fault models.
 
 The New Zealand Community Fault Model (CFM) is a collection of fault data for New
 Zealand. The CFM ships with this package as a GeoJSON file (NZTM, EPSG:2193)
-converted from the GNS shapefile release, and can be accessed using the
-functions in this module. The function `most_likely_nodal_plane` can be used to
+converted from the GNS shapefile release, as the fault model of the ``nz``
+region (see `source_modelling.regions`), and can be accessed using the
+functions in this module. A fault model of another region uses the same
+attribute names, in the projected CRS named by its file. The function `most_likely_nodal_plane` can be used to
 find the most likely nodal plane for a given centroid and two nodal planes, by
 querying nearby faults in the CFM.
 
@@ -23,7 +25,6 @@ import json
 import re
 from dataclasses import dataclass
 from enum import Enum, Flag, auto
-from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -33,22 +34,28 @@ import numpy.typing as npt
 import pyproj
 import shapely
 
-import source_modelling
+from source_modelling import regions
 from source_modelling.crs import (
     grid_bearing,
     grid_to_true_bearing,
     projected_to_wgs_depth,
+    validate_crs,
 )
 
 if TYPE_CHECKING:
     import geopandas as gpd
 
 CFM_CRS = pyproj.CRS.from_epsg(2193)
-"""pyproj.CRS: The CRS of the CFM traces (EPSG:2193, NZTM2000).
+"""pyproj.CRS: The CRS of the New Zealand CFM traces (EPSG:2193, NZTM2000).
 
-The CFM is New Zealand data and stays in NZTM whatever the CRS of the
-sources it is compared with. Traces are in (easting, northing) order.
+The New Zealand CFM stays in NZTM whatever the CRS of the sources it is
+compared with. Traces are in (easting, northing) order. A fault model file
+of another region names its own CRS.
 """
+
+GEOJSON_DEFAULT_CRS = pyproj.CRS.from_user_input("OGC:CRS84")
+"""pyproj.CRS: The CRS of a GeoJSON file without a ``crs`` member, WGS84
+longitude and latitude (RFC 7946, section 4)."""
 
 
 class NodalPlane(NamedTuple):
@@ -158,7 +165,7 @@ class FaultStatus(Enum):
 
 
 class NeotectonicDomain(Enum):
-    """Enum for neotectonic domains with their corresponding IDs."""
+    """Enum for the neotectonic domains of the New Zealand CFM with their IDs."""
 
     HIKURANGI_SUBDUCTION_FRONT = 10
     """Hikurangi Subduction Front (10)."""
@@ -239,13 +246,13 @@ class CommunityFault:
     """Represents a community fault with various attributes."""
 
     trace: shapely.LineString
-    """The trace of the fault, in NZTM (EPSG:2193) (easting, northing)."""
+    """The trace of the fault, in (easting, northing) in `crs`."""
     fault_status: FaultStatus
     """The status of the fault."""
     name: str
     """The name of the fault."""
-    domain: NeotectonicDomain
-    """The neotectonic domain of the fault."""
+    domain: NeotectonicDomain | None
+    """The neotectonic domain of the fault, None if the fault model has none."""
     dip_range: Range
     """The dip range of the fault."""
     dip_dir: CompassDirection | None
@@ -278,30 +285,126 @@ class CommunityFault:
     """The reference for the fault data."""
     comments: str | None
     """Additional comments about the fault."""
+    crs: pyproj.CRS = CFM_CRS
+    """The projected CRS of the trace."""
+
+
+def _file_crs(fault_model: dict) -> pyproj.CRS:
+    """Read the CRS of a GeoJSON FeatureCollection.
+
+    Parameters
+    ----------
+    fault_model : dict
+        The parsed GeoJSON file.
+
+    Returns
+    -------
+    pyproj.CRS
+        The CRS named by the ``crs`` member, or `GEOJSON_DEFAULT_CRS` if the
+        file has none.
+    """
+    crs_member = fault_model.get("crs")
+    if crs_member is None:
+        return GEOJSON_DEFAULT_CRS
+    return pyproj.CRS.from_user_input(crs_member["properties"]["name"])
+
+
+def _target_crs(file_crs: pyproj.CRS, crs: pyproj.CRS | str | int | None) -> pyproj.CRS:
+    """Choose and check the CRS of the loaded traces.
+
+    Parameters
+    ----------
+    file_crs : pyproj.CRS
+        The CRS of the file.
+    crs : pyproj.CRS | str | int | None
+        The requested CRS, None for the CRS of the file.
+
+    Returns
+    -------
+    pyproj.CRS
+        The projected CRS of the traces.
+
+    Raises
+    ------
+    ValueError
+        If the CRS is not projected or its unit is not the metre.
+    """
+    if crs is None and not file_crs.is_projected:
+        raise ValueError(
+            f"The fault model file is in the geographic CRS {file_crs.name!r}"
+            " (a file without a crs member is longitude and latitude, as"
+            " RFC 7946 says). Pass a projected crs for the traces."
+        )
+    target = validate_crs(file_crs if crs is None else crs)
+    units = {axis.unit_name for axis in target.axis_info}
+    if units != {"metre"}:
+        raise ValueError(
+            f"The fault model CRS {target.name!r} must have metre units, got"
+            f" {sorted(units)}."
+        )
+    return target
 
 
 def load_community_fault_model(
     community_fault_model_ffp: Path | Traversable,
+    crs: pyproj.CRS | str | int | None = None,
 ) -> list[CommunityFault]:
     """Load the community fault model from a GeoJSON file.
 
     Parameters
     ----------
     community_fault_model_ffp : Path | Traversable
-        The file path to a GeoJSON FeatureCollection of fault traces in NZTM
-        (EPSG:2193) coordinates, with the attribute columns of the CFM
-        shapefile release as feature properties.
+        The file path to a GeoJSON FeatureCollection of fault traces, with
+        the attribute columns of the New Zealand CFM shapefile release as
+        feature properties. ``Domain_No`` is optional. The CRS comes from
+        the ``crs`` member of the file (for example
+        ``urn:ogc:def:crs:EPSG::2193``); a file without one is WGS84
+        longitude and latitude (RFC 7946).
+    crs : pyproj.CRS | str | int | None, optional
+        The projected CRS to put the traces in, None to keep the CRS of the
+        file. A file in a geographic CRS needs one.
 
     Returns
     -------
     list[CommunityFault]
-        A list of CommunityFault objects.
+        A list of CommunityFault objects with traces in (easting, northing)
+        in the projected CRS.
+
+    Raises
+    ------
+    ValueError
+        If the CRS of the traces is not projected or its unit is not the
+        metre, or if a file in a geographic CRS has coordinates that are not
+        longitude and latitude.
     """
+    with community_fault_model_ffp.open("r", encoding="utf-8") as fault_model_file:
+        fault_model = json.load(fault_model_file)
+
+    file_crs = _file_crs(fault_model)
+    trace_crs = _target_crs(file_crs, crs)
+    to_trace_crs = (
+        None
+        if file_crs == trace_crs
+        else pyproj.Transformer.from_crs(file_crs, trace_crs, always_xy=True)
+    )
 
     def feature_trace(feature: dict) -> shapely.LineString:
-        # GeoJSON stores (x=easting, y=northing), the order of the traces.
+        # GeoJSON stores (x, y): (easting, northing) or (lon, lat).
         points = np.array(feature["geometry"]["coordinates"], dtype=float)
-        strike = line_segment_strike(points[0], points[-1])
+        if file_crs.is_geographic and (
+            np.any(np.abs(points[:, 0]) > 360.0) or np.any(np.abs(points[:, 1]) > 90.0)
+        ):
+            raise ValueError(
+                f"Fault {feature['properties']['Name']!r} has coordinates that are"
+                f" not longitude and latitude, but the file is in {file_crs.name!r}."
+                " Give a projected file a crs member, for example"
+                " urn:ogc:def:crs:EPSG::2193."
+            )
+        if to_trace_crs is not None:
+            points[:, 0], points[:, 1] = to_trace_crs.transform(
+                points[:, 0], points[:, 1]
+            )
+        strike = line_segment_strike(points[0], points[-1], trace_crs)
         try:
             compass_direction = CompassDirection[feature["properties"]["Dip_dir"]]
             # Orient the trace so the fault dips to the right (dip
@@ -312,9 +415,6 @@ def load_community_fault_model(
         except KeyError:
             pass
         return shapely.LineString(points)
-
-    with community_fault_model_ffp.open("r", encoding="utf-8") as fault_model_file:
-        fault_model = json.load(fault_model_file)
 
     fault_status_map = {
         "A-LS": FaultStatus.ACTIVE_SEISOGENIC,
@@ -330,7 +430,9 @@ def load_community_fault_model(
                 trace=feature_trace(feature),
                 fault_status=fault_status_map[properties["Fault_stat"]],
                 name=properties["Name"],
-                domain=NeotectonicDomain(properties["Domain_No"]),
+                domain=NeotectonicDomain(properties["Domain_No"])
+                if properties.get("Domain_No") is not None
+                else None,
                 dip_range=Range(
                     properties["Dip_min"],
                     properties["Dip_pref"],
@@ -367,35 +469,53 @@ def load_community_fault_model(
                 quality_code=properties["QualCode"],
                 reference=properties["References"],
                 comments=properties["Comments"],
+                crs=trace_crs,
             )
         )
 
     return faults
 
 
-def get_community_fault_model() -> list[CommunityFault]:
-    """Get the community fault model.
+def get_community_fault_model(
+    region: str = regions.DEFAULT_REGION,
+) -> list[CommunityFault]:
+    """Get the community fault model of a region.
+
+    Parameters
+    ----------
+    region : str, optional
+        The region key (see `source_modelling.regions`), ``"nz"`` (the New
+        Zealand CFM) by default.
 
     Returns
     -------
     list[CommunityFault]
         A list of CommunityFault objects.
     """
+    region_data = regions.get_region(region)
     return load_community_fault_model(
-        resources.files(source_modelling) / "NZ_CFM" / "NZ_CFM_v1_0.geojson"
+        region_data.fault_model_path, region_data.fault_model_crs
     )
 
 
-def community_fault_model_as_geodataframe() -> "gpd.GeoDataFrame":
+def community_fault_model_as_geodataframe(
+    region: str = regions.DEFAULT_REGION,
+) -> "gpd.GeoDataFrame":
     """
-    Convert the community fault model to a GeoDataFrame.
+    Convert the community fault model of a region to a GeoDataFrame.
+
+    Parameters
+    ----------
+    region : str, optional
+        The region key (see `source_modelling.regions`), ``"nz"`` by default.
 
     Returns
     -------
     gpd.GeoDataFrame
         A GeoDataFrame containing the community fault model data, with the
-        coordinate reference system set to EPSG:2193 and the geometry column
-        set to 'trace'. The index is set to the fault names.
+        coordinate reference system of the fault model (EPSG:2193 for
+        ``"nz"``) and the geometry column set to 'trace'. The index is set
+        to the fault names.
     """
     # geopandas is imported here so that the other functions of the cfm module
     # may be used without requiring it be installed.
@@ -407,9 +527,15 @@ def community_fault_model_as_geodataframe() -> "gpd.GeoDataFrame":
         )
         raise
 
-    model = get_community_fault_model()
+    model = get_community_fault_model(region)
+    crs = model[0].crs if model else CFM_CRS
     return gpd.GeoDataFrame(
-        [vars(fault) for fault in model], geometry="trace", crs=CFM_CRS
+        [
+            {key: value for key, value in vars(fault).items() if key != "crs"}
+            for fault in model
+        ],
+        geometry="trace",
+        crs=crs,
     ).set_index("name")
 
 
@@ -468,6 +594,7 @@ def most_likely_nodal_plane(
     centroid: npt.NDArray,
     nodal_plane_1: NodalPlane,
     nodal_plane_2: NodalPlane,
+    region: str = regions.DEFAULT_REGION,
 ) -> NodalPlane:
     """Find the nodal plane most likely to be the fault plane.
 
@@ -487,6 +614,10 @@ def most_likely_nodal_plane(
         The first nodal plane.
     nodal_plane_2 : NodalPlane
         The second nodal plane.
+    region : str, optional
+        The region key of the fault model and nodal plane model (see
+        `source_modelling.regions`), ``"nz"`` by default. The slab and Moho
+        grids are global.
 
     Returns
     -------
@@ -495,21 +626,25 @@ def most_likely_nodal_plane(
     """
     from source_modelling.focal_mechanism import CMTClassifier
 
-    classifier = CMTClassifier.from_faults(faults)
+    classifier = CMTClassifier.from_faults(faults, region)
     return classifier.most_likely_nodal_plane(centroid, nodal_plane_1, nodal_plane_2)
 
 
-def line_segment_strike(point_a: npt.ArrayLike, point_b: npt.ArrayLike) -> float:
+def line_segment_strike(
+    point_a: npt.ArrayLike, point_b: npt.ArrayLike, crs: pyproj.CRS = CFM_CRS
+) -> float:
     """Calculate the strike of a line segment defined by two points.
 
     Parameters
     ----------
     point_a : npt.ArrayLike
-        The first point of the line segment, in NZTM (EPSG:2193)
-        (easting, northing).
+        The first point of the line segment, in (easting, northing) in
+        ``crs``.
     point_b : npt.ArrayLike
-        The second point of the line segment, in NZTM (EPSG:2193)
-        (easting, northing).
+        The second point of the line segment, in (easting, northing) in
+        ``crs``.
+    crs : pyproj.CRS, default EPSG:2193
+        The projected CRS of the points.
 
     Returns
     -------
@@ -521,7 +656,7 @@ def line_segment_strike(point_a: npt.ArrayLike, point_b: npt.ArrayLike) -> float
     point_a = np.asarray(point_a, dtype=float)
     point_b = np.asarray(point_b, dtype=float)
     return grid_to_true_bearing(
-        projected_to_wgs_depth(point_a, CFM_CRS),
+        projected_to_wgs_depth(point_a, crs),
         grid_bearing(point_b - point_a),
-        CFM_CRS,
+        crs,
     )

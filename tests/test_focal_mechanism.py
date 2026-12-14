@@ -1,9 +1,11 @@
 import numpy as np
+import pyproj
 import pytest
 
-from source_modelling import focal_mechanism
+from source_modelling import community_fault_model, focal_mechanism, regions, slab2
 from source_modelling.community_fault_model import NodalPlane
 from source_modelling.focal_mechanism import TectonicType
+from tests.fault_models import SANTIAGO, UTM_19S
 
 # 2003 Fiordland earthquake (GeoNet 2103645), a Puysegur interface event.
 CENTROID = np.array([-45.1929, 166.83, 22.0])
@@ -93,16 +95,6 @@ def test_centroid_with_non_finite_lat_lon_raises(
         classifier.tectonic_type(centroid, PLANE_1, PLANE_2)
 
 
-def test_slab_query():
-    slab_model = focal_mechanism.SlabModel.load()
-    # Hikurangi interface beneath Wellington, in either longitude convention.
-    slab = slab_model.query(-41.3, 174.8)
-    assert slab.present
-    assert 15 < slab.depth < 35
-    assert slab_model.query(-41.3, 174.8 - 360) == slab
-    assert not slab_model.query(-43.5, 172.6).present  # Christchurch
-
-
 @pytest.mark.parametrize(
     "plane_a, plane_b, expected",
     [
@@ -174,18 +166,20 @@ def test_tectonic_type_probabilities(
     ] == pytest.approx(expected)
 
 
-def test_seismogenic_zone(classifier: focal_mechanism.CMTClassifier):
-    slab_model = classifier.slab_model
-    assert slab_model.query(-41.3, 174.8).seismogenic_zone.depth == 47.0  # Hikurangi
-    assert slab_model.query(*CENTROID[:2]).seismogenic_zone.depth == 30.0  # Puysegur
-
-
 def test_moho_model():
     moho_model = focal_mechanism.MohoModel.load()
     wellington = moho_model.depth(-41.3, 174.8)
     assert 15 < wellington < 45
     assert moho_model.depth(-37.0, 179.5 - 360) == moho_model.depth(-37.0, 179.5)
-    assert moho_model.depth(0.0, 0.0) == np.inf
+    # The grid is global and continuous across the antimeridian.
+    assert 5 < moho_model.depth(0.0, 0.0) < 75
+    # At the antimeridian it is the mean of the cells on either side.
+    assert moho_model.depth(-30.0, 180.0) == pytest.approx(
+        (moho_model.depth(-30.0, 179.5) + moho_model.depth(-30.0, -179.5)) / 2
+    )
+    assert moho_model.depth(-30.0, -180.0) == moho_model.depth(-30.0, 180.0)
+    for lon in np.linspace(-180.0, 180.0, 721):
+        assert np.isfinite(moho_model.depth(-30.0, lon))
 
 
 def test_tectonic_type(classifier: focal_mechanism.CMTClassifier):
@@ -199,7 +193,7 @@ def test_tectonic_type(classifier: focal_mechanism.CMTClassifier):
     ) == classifier.tectonic_type_probabilities(CENTROID, PLANE_2, PLANE_1)
 
     # Thrusting on the Hikurangi interface beneath Wellington.
-    slab = classifier.slab_model.query(-41.3, 174.8)
+    slab = classifier.slab_model.query(-41.3, 174.8, 20.0)
     on_interface = np.array([-41.3, 174.8, slab.depth])
     thrust = NodalPlane(slab.strike, slab.dip, 95.0)
     assert classifier.tectonic_type(on_interface, thrust) == TectonicType.INTERFACE
@@ -271,54 +265,6 @@ def test_kagan_angle_is_invariant_to_strike_rotation():
         )
 
 
-def _synthetic_slab_grids() -> dict[str, np.ndarray]:
-    lats = np.array([-42.0, -41.0])
-    return {
-        # A region in 0..360 longitudes whose strike wraps through north.
-        "aaa_lat": lats,
-        "aaa_lon": np.array([181.0, 182.0]),
-        "aaa_depth": np.array([[10.0, 20.0], [30.0, 40.0]]),
-        "aaa_dip": np.array([[10.0, 10.0], [30.0, 30.0]]),
-        "aaa_strike": np.array([[350.0, 10.0], [350.0, 10.0]]),
-        # A region in -180..180 longitudes.
-        "bbb_lat": lats,
-        "bbb_lon": np.array([170.0, 171.0]),
-        "bbb_depth": np.full((2, 2), 50.0),
-        "bbb_dip": np.full((2, 2), 45.0),
-        "bbb_strike": np.full((2, 2), 90.0),
-    }
-
-
-def test_slab_model_from_grids():
-    zone = focal_mechanism.SeismogenicZone(25.0, 80.0)
-    slab_model = focal_mechanism.SlabModel(_synthetic_slab_grids(), {"aaa": zone})
-
-    # Bilinear interpolation at the cell centre; strike averages through north.
-    centre = slab_model.query(-41.5, 181.5)
-    assert centre.present
-    assert centre.depth == pytest.approx(25.0)
-    assert centre.dip == pytest.approx(20.0)
-    assert min(centre.strike, 360.0 - centre.strike) == pytest.approx(0.0, abs=1e-9)
-    assert centre.seismogenic_zone == zone
-    # Corners reproduce the grid values, in either longitude convention.
-    corner = slab_model.query(-42.0, 182.0)
-    assert (corner.depth, corner.dip, corner.strike) == pytest.approx(
-        (20.0, 10.0, 10.0)
-    )
-    assert slab_model.query(-42.0, 182.0 - 360.0) == corner
-
-    # A region without a seismogenic zone takes the default.
-    other = slab_model.query(-41.5, 170.5)
-    assert (other.depth, other.dip, other.strike) == pytest.approx((50.0, 45.0, 90.0))
-    assert other.seismogenic_zone == focal_mechanism.DEFAULT_SEISMOGENIC_ZONE
-    assert slab_model.query(-41.5, 170.5 + 360.0) == other
-
-    # Outside both regions.
-    outside = slab_model.query(-30.0, 175.0)
-    assert not outside.present
-    assert np.isnan(outside.dip) and np.isnan(outside.strike)
-
-
 @pytest.mark.parametrize("centroid", [[-45.0], [-45.0, 166.0, 10.0, 1.0], []])
 def test_centroid_with_wrong_size_raises(
     classifier: focal_mechanism.CMTClassifier, centroid: list[float]
@@ -355,44 +301,76 @@ def test_moho_model_from_grid():
     assert moho_model.depth(-41.5, 175.0) == np.inf
 
 
-def test_slab_model_region_crossing_antimeridian():
-    # A region in 0..360 longitudes whose second-to-last longitude is exactly
-    # 180 and whose last longitude only just passes it: queries on either side
-    # of the antimeridian, in either convention, fall inside the region.
-    grids = {
-        "aaa_lat": np.array([-42.0, -41.0]),
-        "aaa_lon": np.array([179.0, 180.0, 180.5]),
-        "aaa_depth": np.array([[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]]),
-        "aaa_dip": np.full((2, 3), 15.0),
-        "aaa_strike": np.full((2, 3), 45.0),
-    }
-    slab_model = focal_mechanism.SlabModel(grids)
+def test_moho_model_from_signed_longitude_grid():
+    # A grid in -180..180 longitudes in the western hemisphere.
+    lat = np.array([-34.0, -33.0])
+    lon = np.array([-72.0, -70.0, -68.0])
+    depth = np.array([[30.0, 40.0, 50.0], [30.0, 40.0, 50.0]])
+    moho_model = focal_mechanism.MohoModel(lat, lon, depth)
 
-    east = slab_model.query(-41.5, -179.75)  # 180.25 E
-    assert east.present
-    assert (east.depth, east.dip, east.strike) == pytest.approx((25.0, 15.0, 45.0))
-    assert slab_model.query(-41.5, 180.25) == east
-    assert slab_model.query(-41.5, -180.0).depth == pytest.approx(20.0)
-    assert slab_model.query(-41.5, 179.5).depth == pytest.approx(15.0)
-    assert slab_model.query(-41.5, 179.5 - 360.0).depth == pytest.approx(15.0)
+    assert moho_model.depth(-33.5, -71.0) == pytest.approx(35.0)
+    # Longitudes in 0..360 are wrapped onto the -180..180 grid.
+    assert moho_model.depth(-33.5, -71.0 + 360.0) == pytest.approx(35.0)
+    assert moho_model.depth(-33.5, -66.0) == np.inf
 
 
-def test_slab_model_region_in_signed_longitudes():
-    # A global region given in -180..180 longitudes, ending exactly at 180,
-    # must be queried in that convention.
-    grids = {
-        "aaa_lat": np.array([-42.0, -41.0]),
-        "aaa_lon": np.array([-180.0, -10.0, 10.0, 180.0]),
-        "aaa_depth": np.array([[5.0, 10.0, 30.0, 40.0], [5.0, 10.0, 30.0, 40.0]]),
-        "aaa_dip": np.full((2, 4), 20.0),
-        "aaa_strike": np.full((2, 4), 270.0),
-    }
-    slab_model = focal_mechanism.SlabModel(grids)
+def test_loaders_are_cached():
+    assert focal_mechanism.MohoModel.load() is focal_mechanism.MohoModel.load()
+    assert (
+        focal_mechanism.CMTClassifier.load("nz") is focal_mechanism.CMTClassifier.load()
+    )
+    assert (
+        focal_mechanism.CMTClassifier.load("NZ") is focal_mechanism.CMTClassifier.load()
+    )
+    classifier = focal_mechanism.CMTClassifier.load()
+    assert classifier.slab_model is slab2.SlabModel.load()
+    assert classifier.moho_model is focal_mechanism.MohoModel.load()
+    with pytest.raises(KeyError, match="Unknown region"):
+        focal_mechanism.CMTClassifier.load("xx")
 
-    west = slab_model.query(-41.5, -5.0)
-    assert west.present
-    assert (west.depth, west.dip, west.strike) == pytest.approx((15.0, 20.0, 270.0))
-    assert slab_model.query(-41.5, 355.0) == west
-    assert slab_model.query(-41.5, 0.0).depth == pytest.approx(20.0)
-    assert slab_model.query(-41.5, -95.0).depth == pytest.approx(7.5)
-    assert not slab_model.query(-43.0, 0.0).present
+
+def test_classifier_for_registered_region(chile_region: regions.Region):
+    classifier = focal_mechanism.CMTClassifier.load("cl")
+    assert classifier is focal_mechanism.CMTClassifier.load("cl")
+    assert classifier.segments.crs == UTM_19S
+    # The slab and Moho are global, so a region needs neither.
+    slab = classifier.slab_model.query(*SANTIAGO, 20.0)
+    assert slab.zone == "sam"
+    assert slab.seismogenic_zone == slab2.SEISMOGENIC_ZONES["sam"]
+    assert 60 < slab.depth < 100
+    assert classifier.moho_model is not None
+    assert 30 < classifier.moho_model.depth(*SANTIAGO) < 70
+
+    # Distances are measured in UTM 19S: 5 km east of the north-striking
+    # trace (NZTM would stretch this by about 1.5 here).
+    lat, lon = SANTIAGO
+    geod = pyproj.Geod(ellps="WGS84")
+    mid_lon, mid_lat, _ = geod.fwd(lon, lat, 0.0, 5_000.0)
+    east_lon, east_lat, _ = geod.fwd(mid_lon, mid_lat, 90.0, 5_000.0)
+    misfits = classifier.segments.plane_misfits(
+        east_lat, east_lon, 0.0, NodalPlane(0.0, 60.0, 160.0)
+    )
+    assert misfits[0] == pytest.approx(0.0, abs=0.01)
+    assert np.expm1(misfits[4]) == pytest.approx(5.0, rel=2e-3)
+
+    # The fault matches the north-striking plane, not the auxiliary plane.
+    plane_1 = NodalPlane(0.0, 60.0, 160.0)
+    plane_2 = NodalPlane(101.5, 72.6, 31.7)  # Auxiliary plane, rounded.
+    centroid = [east_lat, east_lon, 5.0]
+    assert classifier.most_likely_nodal_plane(centroid, plane_2, plane_1) == plane_1
+
+
+def test_replaced_region_is_reloaded(chile_region: regions.Region):
+    classifier = focal_mechanism.CMTClassifier.load("cl")
+    replacement = regions.Region(
+        key="cl", name="Chile", fault_model_file=chile_region.fault_model_file
+    )
+    regions.register_region(replacement, replace=True)
+    assert focal_mechanism.CMTClassifier.load("cl") is not classifier
+
+
+def test_fault_segment_index_rejects_mixed_crs(chile_region: regions.Region):
+    chile = community_fault_model.get_community_fault_model("cl")
+    nz = community_fault_model.get_community_fault_model()[:1]
+    with pytest.raises(ValueError, match="same CRS"):
+        focal_mechanism.FaultSegmentIndex(chile + nz)

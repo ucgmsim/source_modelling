@@ -412,3 +412,31 @@ def true_to_grid_bearing(
         :func:`grid_convergence`).
     """
     return float((true_bearing - grid_convergence(lat_lon, crs)) % 360)
+
+
+def wrap_longitude(lon: float, start: float) -> float:
+    """Wrap a longitude into the 360 degrees from ``start``.
+
+    Querying a geographic grid at ``wrap_longitude(lon, grid_lon[0])``
+    works whatever the longitude convention of the grid and of ``lon``.
+
+    Parameters
+    ----------
+    lon : float
+        Longitude in degrees, in any convention.
+    start : float
+        Start of the range in degrees.
+
+    Returns
+    -------
+    float
+        The longitude in degrees, in ``[start, start + 360)``.
+
+    Examples
+    --------
+    >>> wrap_longitude(-170.0, start=0.0)
+    190.0
+    >>> wrap_longitude(190.0, start=-180.0)
+    -170.0
+    """
+    return start + (lon - start) % 360.0

@@ -48,7 +48,7 @@ ml = ["scikit-learn>=1.6"]
 
 
 [tool.setuptools.package-data]
-source_modelling = ['NZ_CFM/*', 'py.typed', 'srf_parser.pyi']
+source_modelling = ['data/*/*', 'py.typed', 'srf_parser.pyi']
 
 [tool.setuptools.package-dir]
 source_modelling = "source_modelling"
