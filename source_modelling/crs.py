@@ -199,7 +199,7 @@ def check_same_crs(*objects: HasCRS) -> pyproj.CRS:
     """
     crs = objects[0].crs
     for other in objects[1:]:
-        if other.crs is not crs and other.crs != crs:
+        if other.crs != crs:
             raise ValueError(
                 "Sources must have the same CRS, got"
                 f" {crs.name!r} and {other.crs.name!r}."
