@@ -33,25 +33,51 @@ to the loaders:
 >>> classifier = focal_mechanism.CMTClassifier.load("xx")
 
 The nodal plane model of the ``nz`` region was fitted to New Zealand data
-against the New Zealand CFM (see `source_modelling.focal_mechanism`). A
-region without its own fit uses these weights. The ``global`` region has
-its own weights, fitted to New Zealand and worldwide (SRCMOD) events
-against the GAF-DB, because the New Zealand weights are overconfident with
-the coarser GAF-DB (see ``scripts/evaluate_fault_model_transfer.py``).
+against the New Zealand CFM (see `source_modelling.focal_mechanism`). The
+``global`` region has its own weights, fitted to New Zealand and worldwide
+(SRCMOD) events against the GAF-DB, because the New Zealand weights are
+overconfident with the coarser GAF-DB (see
+``scripts/evaluate_fault_model_transfer.py``). A region without its own fit
+uses the weights of its fault model format: the New Zealand weights for a
+community fault model, the global weights for a GAF-DB file.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from enum import StrEnum
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING
 
 import pyproj
 
 import source_modelling
+from source_modelling import active_faults
+
+if TYPE_CHECKING:
+    from source_modelling.community_fault_model import CommunityFault
 
 DEFAULT_REGION = "nz"
 """str: The key of the default region (New Zealand)."""
+
+
+class FaultModelFormat(StrEnum):
+    """The file format of a region's fault model."""
+
+    CFM = "cfm"
+    """A GeoJSON community fault model with the attributes of the New Zealand CFM."""
+
+    GEM = "gem"
+    """A GEM GAF-DB file built by ``scripts/build_gem_active_faults.py``."""
+
+
+DEFAULT_NODAL_PLANE_MODEL_FILES = {
+    FaultModelFormat.CFM: "nz/nodal_plane_model.json",
+    FaultModelFormat.GEM: "global/nodal_plane_model.json",
+}
+"""The nodal plane model of a region without its own, by fault model format."""
 
 
 def _data_path(file: str | Path) -> Path | Traversable:
@@ -92,22 +118,29 @@ class Region:
     name : str
         Full name of the region.
     fault_model_file : str | Path
-        The fault model. For ``fault_model_format="cfm"``, a GeoJSON
-        community fault model with the attribute names of the New Zealand
-        CFM (see
+        The fault model. For `FaultModelFormat.CFM`, a GeoJSON community
+        fault model with the attribute names of the New Zealand CFM (see
         `source_modelling.community_fault_model.load_community_fault_model`),
         whose CRS comes from the ``crs`` member of the file. For
-        ``"gem"``, a GEM GAF-DB file (see
+        `FaultModelFormat.GEM`, a GEM GAF-DB file (see
         `source_modelling.active_faults.load_active_faults`).
     fault_model_crs : pyproj.CRS | str | int | None, optional
         Projected CRS to put the fault traces in, None to keep the CRS of
-        the file. A file in a geographic CRS needs one. Only for ``"cfm"``.
-    nodal_plane_model_file : str | Path, optional
-        JSON nodal plane model (weights and depth temperature). The default
-        is the model of the ``nz`` region, fitted to New Zealand data
-        against the New Zealand CFM.
-    fault_model_format : {"cfm", "gem"}, optional
-        The format of ``fault_model_file``, ``"cfm"`` by default.
+        the file. A file in a geographic CRS needs one. Only for
+        `FaultModelFormat.CFM`.
+    nodal_plane_model_file : str | Path | None, optional
+        JSON nodal plane model (weights and depth temperature). None for
+        the packaged model of the fault model format
+        (`DEFAULT_NODAL_PLANE_MODEL_FILES`): for a community fault model the
+        New Zealand weights, for a GAF-DB file the global weights.
+    fault_model_format : FaultModelFormat, optional
+        The format of ``fault_model_file``, `FaultModelFormat.CFM` by
+        default. A string such as ``"gem"`` is converted.
+
+    Raises
+    ------
+    ValueError
+        If ``fault_model_format`` is not a `FaultModelFormat`.
     """
 
     key: str
@@ -122,11 +155,18 @@ class Region:
     fault_model_crs: pyproj.CRS | str | int | None = None
     """Projected CRS of the fault traces, None for the CRS of the file."""
 
-    nodal_plane_model_file: str | Path = "nz/nodal_plane_model.json"
-    """JSON nodal plane model; the default was fitted to New Zealand data."""
+    nodal_plane_model_file: str | Path | None = None
+    """JSON nodal plane model, None for the default of the fault model format."""
 
-    fault_model_format: Literal["cfm", "gem"] = "cfm"
-    """``"cfm"`` for a CFM-style GeoJSON, ``"gem"`` for a GEM GAF-DB file."""
+    fault_model_format: FaultModelFormat = FaultModelFormat.CFM
+    """The format of the fault model file."""
+
+    def __post_init__(self) -> None:
+        """Convert the fault model format to the enum, so it cannot be invalid."""
+        # The dataclass is frozen, so the field is set past __setattr__.
+        object.__setattr__(
+            self, "fault_model_format", FaultModelFormat(self.fault_model_format)
+        )
 
     @property
     def fault_model_path(self) -> Path | Traversable:
@@ -136,7 +176,31 @@ class Region:
     @property
     def nodal_plane_model_path(self) -> Path | Traversable:
         """Path | Traversable: The nodal plane model file."""
+        if self.nodal_plane_model_file is None:
+            return _data_path(DEFAULT_NODAL_PLANE_MODEL_FILES[self.fault_model_format])
         return _data_path(self.nodal_plane_model_file)
+
+    def load_faults(self) -> list[CommunityFault] | list[active_faults.ActiveFault]:
+        """Load the fault model.
+
+        Returns
+        -------
+        list[CommunityFault] | list[active_faults.ActiveFault]
+            The faults: `CommunityFault` for `FaultModelFormat.CFM`,
+            `source_modelling.active_faults.ActiveFault` for
+            `FaultModelFormat.GEM`.
+        """
+        # Imported here because community_fault_model imports this module
+        # for its default region.
+        from source_modelling import community_fault_model
+
+        match self.fault_model_format:
+            case FaultModelFormat.CFM:
+                return community_fault_model.load_community_fault_model(
+                    self.fault_model_path, self.fault_model_crs
+                )
+            case FaultModelFormat.GEM:
+                return active_faults.load_active_faults(self.fault_model_path)
 
 
 REGIONS: dict[str, Region] = {
@@ -145,15 +209,13 @@ REGIONS: dict[str, Region] = {
         key="nz",
         name="New Zealand",
         fault_model_file="nz/NZ_CFM_v1_0.geojson",
-        nodal_plane_model_file="nz/nodal_plane_model.json",
     ),
     # Licence: see "GEM Global Active Faults Database" in LICENCE.
     "global": Region(
         key="global",
         name="Global (GEM Global Active Faults Database)",
         fault_model_file="global/gem_active_faults.npz",
-        nodal_plane_model_file="global/nodal_plane_model.json",
-        fault_model_format="gem",
+        fault_model_format=FaultModelFormat.GEM,
     ),
 }
 """dict[str, Region]: The known regions by key, built-in and registered."""

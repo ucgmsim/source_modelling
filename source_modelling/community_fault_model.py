@@ -499,7 +499,7 @@ def get_community_fault_model(
         (for example the GAF-DB of the ``"global"`` region).
     """
     region_data = regions.get_region(region)
-    if region_data.fault_model_format != "cfm":
+    if region_data.fault_model_format != regions.FaultModelFormat.CFM:
         raise ValueError(
             f"Region {region_data.key!r} has a {region_data.fault_model_format!r}"
             " fault model, not a community fault model. Load it with"
@@ -627,9 +627,9 @@ def most_likely_nodal_plane(
     nodal_plane_2 : NodalPlane
         The second nodal plane.
     region : str, optional
-        The region key of the fault model and nodal plane model (see
-        `source_modelling.regions`), ``"nz"`` by default. The slab and Moho
-        grids are global.
+        The region key of the nodal plane model (see
+        `source_modelling.regions`), ``"nz"`` by default. Use the region the
+        faults come from. The slab and Moho grids are global.
 
     Returns
     -------
@@ -638,7 +638,9 @@ def most_likely_nodal_plane(
     """
     from source_modelling.focal_mechanism import CMTClassifier
 
-    classifier = CMTClassifier.from_faults(faults, region)
+    classifier = CMTClassifier.from_faults(
+        faults, regions.get_region(region).nodal_plane_model_path
+    )
     return classifier.most_likely_nodal_plane(centroid, nodal_plane_1, nodal_plane_2)
 
 

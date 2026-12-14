@@ -289,7 +289,9 @@ def test_from_faults_rejects_mismatched_features(monkeypatch: pytest.MonkeyPatch
         focal_mechanism.NODAL_PLANE_FEATURE_NAMES[::-1],
     )
     with pytest.raises(ValueError, match="does not match the features"):
-        focal_mechanism.CMTClassifier.from_faults([])
+        focal_mechanism.CMTClassifier.from_faults(
+            [], regions.get_region().nodal_plane_model_path
+        )
 
 
 def test_moho_model_from_grid():

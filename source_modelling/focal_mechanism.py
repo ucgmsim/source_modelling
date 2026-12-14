@@ -55,6 +55,8 @@ import warnings
 from collections.abc import Sequence
 from enum import Enum
 from importlib import resources
+from importlib.resources.abc import Traversable
+from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
@@ -65,12 +67,11 @@ import shapely
 import source_modelling
 from qcore import geo
 from source_modelling import regions
-from source_modelling.active_faults import ActiveFault, load_active_faults
+from source_modelling.active_faults import ActiveFault
 from source_modelling.community_fault_model import (
     CFM_CRS,
     CommunityFault,
     NodalPlane,
-    get_community_fault_model,
 )
 from source_modelling.crs import (
     check_same_crs,
@@ -757,29 +758,42 @@ class CMTClassifier:
     def from_faults(
         cls,
         faults: Sequence[CommunityFault | ActiveFault],
-        region: str = regions.DEFAULT_REGION,
+        nodal_plane_model_file: Path | Traversable,
     ) -> CMTClassifier:
-        """Build the classifier for a list of faults with the model of a region.
+        """Build the classifier for a list of faults and a nodal plane model.
+
+        The weights must suit the fault model: the New Zealand weights are
+        overconfident with the GAF-DB. Take the file from the region the
+        faults belong to, for example
+        ``regions.get_region("global").nodal_plane_model_path`` for
+        `source_modelling.active_faults.load_active_faults`.
 
         Parameters
         ----------
         faults : Sequence[CommunityFault | ActiveFault]
             Faults to index.
-        region : str, optional
-            The region key (see `source_modelling.regions`) of the nodal
-            plane model, ``"nz"`` by default. The slab and Moho grids are
-            global.
+        nodal_plane_model_file : Path | Traversable
+            JSON nodal plane model (weights and depth temperature). The slab
+            and Moho grids are global.
 
         Returns
         -------
         CMTClassifier
             The classifier.
+
+        Raises
+        ------
+        ValueError
+            If the nodal plane model has other features than
+            `NODAL_PLANE_FEATURE_NAMES`.
         """
-        region_data = regions.get_region(region)
-        with region_data.nodal_plane_model_path.open("r") as handle:
+        with nodal_plane_model_file.open("r") as handle:
             model = json.load(handle)
         if model["feature_names"] != NODAL_PLANE_FEATURE_NAMES:
-            raise ValueError("Packaged nodal plane model does not match the features.")
+            raise ValueError(
+                f"Nodal plane model {nodal_plane_model_file} does not match the"
+                " features."
+            )
         return cls(
             FaultSegmentIndex(faults),
             SlabModel.load(),
@@ -810,11 +824,7 @@ class CMTClassifier:
     @functools.cache
     def _load_region(cls, region: regions.Region) -> CMTClassifier:
         """Load the classifier of a region (cached per class and region)."""
-        if region.fault_model_format == "gem":
-            faults = load_active_faults(region.fault_model_path)
-        else:
-            faults = get_community_fault_model(region.key)
-        return cls.from_faults(faults, region.key)
+        return cls.from_faults(region.load_faults(), region.nodal_plane_model_path)
 
     def nodal_plane_contributions(
         self,
