@@ -136,7 +136,7 @@ class _Zone:
     seismogenic_zone: SeismogenicZone
     grid: SlabGrid
 
-    def wrap(self, lat: float, lon: float) -> float | None:
+    def grid_longitude(self, lat: float, lon: float) -> float | None:
         """Longitude of a location in the grid's convention.
 
         Parameters
@@ -237,7 +237,11 @@ class SlabModel:
             angle_quantum = float(data["angle_quantum_deg"])
             grids = {
                 str(code): SlabGrid(
-                    *(data[f"{code}_{name}"] for name in SlabGrid._fields[:5]),
+                    lat=data[f"{code}_lat"],
+                    lon=data[f"{code}_lon"],
+                    depth=data[f"{code}_depth"],
+                    dip=data[f"{code}_dip"],
+                    strike=data[f"{code}_strike"],
                     depth_quantum=depth_quantum,
                     angle_quantum=angle_quantum,
                 )
@@ -265,7 +269,7 @@ class SlabModel:
         """
         best: SlabQuery | None = None
         for zone in self._zones:
-            query_lon = zone.wrap(lat, lon)
+            query_lon = zone.grid_longitude(lat, lon)
             if query_lon is None:
                 continue
             slab_depth, dip, sin_strike, cos_strike = zone.interpolator(
