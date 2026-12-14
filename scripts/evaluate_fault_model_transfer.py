@@ -528,6 +528,7 @@ def main() -> None:
                 },
                 indent=1,
             )
+            + "\n"
         )
         print(f"   Exported the global model to {args.export_global}")
 
