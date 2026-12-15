@@ -17,10 +17,12 @@ planes, scored against the New Zealand CFM. A region without its own fit
 
 A nodal plane model can also have a slab angle term (`SlabAngleTerm`),
 added to the fault log-odds: on the subduction interface it favours the
-plane closer to the Slab2 surface, whatever the faults say. Of the packaged
-models only the ``"global"`` one has it, because almost no subduction trace
-of its fault database records a dip direction. The depth temperature does
-not scale it.
+plane closer to the Slab2 surface, whatever the faults say. The depth
+temperature does not scale it. Both packaged models have the same term,
+fitted to interface events outside New Zealand: most of the New Zealand
+events typed interface are labelled on the plane further from the slab. The
+term therefore lowers the accuracy on the New Zealand labels, from 0.86 to
+0.84 with the New Zealand model in grouped cross-validation.
 
 The tectonic type (crustal, subduction interface or intraslab) follows the
 CatSep plausibility scores of Haynie et al. (2026) against the Slab2
@@ -38,10 +40,7 @@ global. The fault model and the nodal plane weights belong to a region (see
 (``"nz"``) by default. The ``"global"`` region scores the planes against
 the GEM Global Active Faults Database (`source_modelling.active_faults`)
 with weights fitted to it; it is less accurate than a regional CFM (about
-0.75 against 0.87 for New Zealand events in grouped cross-validation). Its
-slab angle term was fitted to worldwide interface events, and costs some of
-that accuracy: many New Zealand events typed interface are labelled on the
-plane further from the slab.
+0.75 against 0.84 for New Zealand events in grouped cross-validation).
 
 `nodal_planes_from_tensor` gives the nodal planes of a moment tensor's best
 double couple, for catalogues that publish only the tensor components (in

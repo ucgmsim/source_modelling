@@ -23,6 +23,14 @@ so the log-odds are then scaled by a depth temperature
 (`source_modelling.focal_mechanism.depth_temperature`) fitted to the
 out-of-fold log-odds. The weights and temperature are exported to
 ``source_modelling/data/nz/nodal_plane_model.json``.
+
+The slab angle term (`source_modelling.focal_mechanism.SlabAngleTerm`) is
+copied from the packaged global model, so export that first
+(``scripts/evaluate_fault_model_transfer.py``). It is fitted to interface
+events outside New Zealand, because most of the labelled events typed
+interface are labelled on the plane further from the slab. The term
+therefore lowers the accuracy on these labels; it is there on physical
+grounds.
 """
 
 import argparse
@@ -36,7 +44,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
 
 from source_modelling import focal_mechanism as fm
+from source_modelling import regions
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
+from source_modelling.slab2 import SlabModel
 
 REPO = Path(__file__).resolve().parent.parent
 REGULARISATION = 0.03
@@ -159,6 +169,45 @@ def main() -> None:
             f"{before:.3f} -> {after:.3f}; {np.mean(log_odds[:, in_bin] >= 0):.3f}"
         )
 
+    with regions.get_region("global").nodal_plane_model_path.open() as handle:
+        slab_angle = json.load(handle)["slab_angle"]
+    classifier = fm.CMTClassifier(
+        segments,
+        SlabModel.load(),
+        weights,
+        scale,
+        depth_rate,
+        fm.MohoModel.load(),
+        fm.SlabAngleTerm(**slab_angle),
+    )
+    slab_log_odds = np.zeros(len(labelled))
+    is_interface = np.zeros(len(labelled), dtype=bool)
+    for i, (lat, lon, centroid_depth, *planes) in enumerate(
+        labelled[columns].to_numpy(float).tolist()
+    ):
+        event = ([lat, lon, centroid_depth], NodalPlane(*planes[:3]))
+        auxiliary = NodalPlane(*planes[3:])
+        slab_log_odds[i] = classifier.nodal_plane_contributions(*event, auxiliary)[
+            fm.SLAB_ANGLE_FEATURE_NAME
+        ]
+        is_interface[i] = (
+            classifier.tectonic_type(*event, auxiliary) is fm.TectonicType.INTERFACE
+        )
+    print("CV accuracy/log-loss without -> with the slab angle term:")
+    without = temperature * log_odds
+    for name, mask in (
+        ("all", np.ones_like(is_interface)),
+        ("interface", is_interface),
+        ("not interface", ~is_interface),
+    ):
+        print(
+            f"  {name:14s} (n={mask.sum():3d}): "
+            + " -> ".join(
+                f"{np.mean(z[:, mask] >= 0):.3f}/{_log_loss(z[:, mask]):.3f}"
+                for z in (without, without + slab_log_odds)
+            )
+        )
+
     if not args.no_export:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with open(args.output_dir / "nodal_plane_model.json", "w") as handle:
@@ -167,6 +216,7 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": weights.tolist(),
                     "temperature": {"scale": scale, "depth_rate": depth_rate},
+                    "slab_angle": slab_angle,
                 },
                 handle,
                 indent=1,

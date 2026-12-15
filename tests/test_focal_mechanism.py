@@ -43,13 +43,17 @@ def test_nodal_plane_probability_is_antisymmetric(
 
 def test_contributions_sum_to_log_odds(classifier: focal_mechanism.CMTClassifier):
     contributions = classifier.nodal_plane_contributions(CENTROID, PLANE_1, PLANE_2)
-    assert list(contributions) == focal_mechanism.NODAL_PLANE_FEATURE_NAMES
+    assert list(contributions) == [
+        *focal_mechanism.NODAL_PLANE_FEATURE_NAMES,
+        focal_mechanism.SLAB_ANGLE_FEATURE_NAME,
+    ]
     p = classifier.nodal_plane_1_probability(CENTROID, PLANE_1, PLANE_2)
     assert sum(contributions.values()) == pytest.approx(np.log(p / (1 - p)))
 
 
 def test_deeper_centroid_is_less_confident(
     classifier: focal_mechanism.CMTClassifier,
+    global_classifier: focal_mechanism.CMTClassifier,
 ):
     depths = [0.0, 50.0, 200.0]
     temperature = focal_mechanism.depth_temperature(
@@ -61,9 +65,16 @@ def test_deeper_centroid_is_less_confident(
     )
     for depth, expected in zip(depths, temperature):
         centroid = [*CENTROID[:2], depth]
-        log_odds = sum(
-            classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2).values()
+        contributions = classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)
+        # The temperature scales the fault terms, not the slab angle term.
+        slab_angle = contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME)
+        assert (
+            slab_angle
+            == global_classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)[
+                "slab_angle"
+            ]
         )
+        log_odds = sum(contributions.values())
         untempered_log_odds = sum(
             untempered.nodal_plane_contributions(centroid, PLANE_1, PLANE_2).values()
         )
@@ -715,12 +726,21 @@ def test_slab_angle_difference_is_continuous_through_vertical():
     assert before == pytest.approx(after, abs=0.01)
 
 
-def test_nz_model_has_no_slab_angle(classifier: focal_mechanism.CMTClassifier):
-    assert classifier.slab_angle_term is None
-    contributions = classifier.nodal_plane_contributions(CENTROID, PLANE_1, PLANE_2)
-    assert list(contributions) == focal_mechanism.NODAL_PLANE_FEATURE_NAMES
-    # The value before the slab angle term was added.
-    assert classifier.nodal_plane_1_probability(
+def test_nz_model_has_the_global_slab_angle_term(
+    classifier: focal_mechanism.CMTClassifier,
+    global_classifier: focal_mechanism.CMTClassifier,
+):
+    assert classifier.slab_angle_term is not None
+    assert classifier.slab_angle_term == global_classifier.slab_angle_term
+    # The 2016 East Cape event 2016p661375: the faults favour the
+    # steep plane, the slab the shallow one.
+    centroid = [-36.9344, 179.1002, 17.0]
+    steep, shallow = NodalPlane(35.0, 83.0, 96.0), NodalPlane(174.0, 9.0, 49.0)
+    faults_only = without_slab_angle(classifier)
+    assert faults_only.most_likely_nodal_plane(centroid, steep, shallow) == steep
+    assert classifier.most_likely_nodal_plane(centroid, steep, shallow) == shallow
+    # Without the term the New Zealand model is as it was before it.
+    assert faults_only.nodal_plane_1_probability(
         CENTROID, PLANE_1, PLANE_2
     ) == pytest.approx(0.8217308720976633, abs=1e-12)
 
