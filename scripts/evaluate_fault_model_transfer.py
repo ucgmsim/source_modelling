@@ -15,12 +15,22 @@ other tectonic settings. This script compares
    (see `read_model` and `read_srcmod`);
 3. the weights fitted to each data set (bootstrap intervals), and a pooled
    model with shared weights against one with separate weights per data
-   set.
+   set;
+4. the packaged global model: weights pooled over every event scored against
+   the GAF-DB, plus a slab angle term
+   (`source_modelling.focal_mechanism.SlabAngleTerm`) fitted to the SRCMOD
+   interface events only. The NZ events typed interface are left out of that
+   fit because most are labelled on the plane further from the slab. The
+   table of match widths shows how the term's accuracy depends on
+   `SLAB_MATCH_WIDTH`, which was chosen by hand.
 
 Run with the ``ml`` dependency group and a directory of SRCMOD ``.fsp``
 files::
 
     uv run --group ml scripts/evaluate_fault_model_transfer.py ~/srcmod/fsp
+
+Add ``--export-global source_modelling/data/global/nodal_plane_model.json`` to
+rebuild the packaged global model.
 
 The packaged global weights were fitted to SRCMOD (Mai and Thingbaijam
 2014; http://equake-rc.info/srcmod/), the FSP files of the distribution of
@@ -37,6 +47,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +60,7 @@ from source_modelling import active_faults, regions
 from source_modelling import focal_mechanism as fm
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
 from source_modelling.fsp import FSPFile, Segment
+from source_modelling.slab2 import SlabModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_cmt_classifiers as train
@@ -72,6 +84,12 @@ SAME_EARTHQUAKE_DAYS = 1
 """Two models are of one earthquake if their hypocentres, magnitudes and dates are this close."""
 
 BOOTSTRAP = 2000
+
+SLAB_MATCH_WIDTH = 25.0
+"""Width in degrees of the slab angle term's mechanism match, chosen by hand."""
+
+SLAB_MATCH_WIDTHS = (15.0, 20.0, 25.0, 30.0, 35.0, 45.0, np.inf)
+"""Match widths to compare; infinity is no mechanism match."""
 
 
 def _plane(normal: np.ndarray, slip: np.ndarray) -> NodalPlane:
@@ -260,17 +278,70 @@ def read_srcmod(fsp_dir: Path) -> pd.DataFrame:
     return pd.DataFrame(events)
 
 
+def _centroids_and_planes(
+    events: pd.DataFrame,
+) -> Iterator[tuple[float, float, float, NodalPlane, NodalPlane]]:
+    """Latitude, longitude, depth, fault plane and auxiliary plane of each event."""
+    return zip(
+        events.lat.to_numpy(float).tolist(),
+        events.lon.to_numpy(float).tolist(),
+        events.depth.to_numpy(float).tolist(),
+        events.fault.tolist(),
+        events.auxiliary.tolist(),
+        strict=True,
+    )
+
+
 def differences(segments: fm.FaultSegmentIndex, events: pd.DataFrame) -> np.ndarray:
     """Fault plane minus auxiliary plane misfits, one row per event."""
     return np.array(
         [
             segments.misfit_difference(lat, lon, depth, fault, auxiliary)
-            for lat, lon, depth, fault, auxiliary in zip(
-                events.lat.to_numpy(float).tolist(),
-                events.lon.to_numpy(float).tolist(),
-                events.depth.to_numpy(float).tolist(),
-                events.fault.tolist(),
-                events.auxiliary.tolist(),
+            for lat, lon, depth, fault, auxiliary in _centroids_and_planes(events)
+        ]
+    )
+
+
+def interface_probabilities(
+    classifier: fm.CMTClassifier, events: pd.DataFrame
+) -> tuple[np.ndarray, np.ndarray]:
+    """P(interface) of each event, and whether interface is its most plausible type."""
+    probabilities = [
+        classifier.tectonic_type_probabilities([lat, lon, depth], fault, auxiliary)
+        for lat, lon, depth, fault, auxiliary in _centroids_and_planes(events)
+    ]
+    return (
+        np.array([p[fm.TectonicType.INTERFACE] for p in probabilities]),
+        np.array(
+            [
+                max(p, key=p.__getitem__) is fm.TectonicType.INTERFACE
+                for p in probabilities
+            ]
+        ),
+    )
+
+
+def slab_angle_differences(
+    slab_model: SlabModel,
+    events: pd.DataFrame,
+    interface_probability: np.ndarray,
+    match_width: float,
+) -> np.ndarray:
+    """Slab angle feature of the fault plane against the auxiliary, one row per event."""
+    return np.array(
+        [
+            [
+                fm.slab_angle_difference(
+                    slab_model.query(lat, lon, depth),
+                    probability,
+                    fault,
+                    auxiliary,
+                    match_width,
+                )
+            ]
+            for (lat, lon, depth, fault, auxiliary), probability in zip(
+                _centroids_and_planes(events),
+                interface_probability.tolist(),
                 strict=True,
             )
         ]
@@ -527,6 +598,61 @@ def main() -> None:
         ],
     }
     print("   Weights: " + " ".join(f"{w:+.3f}" for w in global_weights))
+
+    print(
+        "\n   Slab angle term fitted to SRCMOD interface events, grouped CV"
+        " accuracy/log-loss:"
+    )
+    slab_model = SlabModel.load()
+    # The tectonic type does not use the weights.
+    typing = fm.CMTClassifier(
+        gem, slab_model, np.zeros_like(weights), moho_model=fm.MohoModel.load()
+    )
+    interface_probability, is_interface = interface_probabilities(typing, gem_events)
+    fit_to = is_interface & ~is_nz
+    subsets = {
+        "all": np.ones_like(is_nz),
+        "SRCMOD interface": fit_to,
+        "NZ interface": is_interface & is_nz,
+        "not interface": ~is_interface,
+        "all NZ": is_nz,
+    }
+    print(
+        f"   {'width':>7s} {'weight':>8s} "
+        + " ".join(f"{f'{s} ({m.sum()})':>22s}" for s, m in subsets.items())
+    )
+    fault_log_odds = global_temperature * gem_cv
+    slab_weights = {}
+    results["slab_angle"] = []
+    for width in (None, *SLAB_MATCH_WIDTHS):
+        log_odds, slab_weight = fault_log_odds, 0.0
+        if width is not None:
+            feature = slab_angle_differences(
+                slab_model, gem_events, interface_probability, width
+            )
+            log_odds = fault_log_odds + train._cross_validate(
+                feature, gem_groups, fit_to=fit_to
+            )
+            slab_weight = float(train._fit_weights(feature[fit_to])[0])
+            slab_weights[width] = slab_weight
+        scores = {
+            subset: (
+                float(np.mean(log_odds[:, mask] > 0)),
+                float(np.mean(per_event_loss(log_odds[:, mask]))),
+            )
+            for subset, mask in subsets.items()
+        }
+        results["slab_angle"].append(
+            {"match_width": str(width), "weight": slab_weight, "cv": scores}
+        )
+        print(
+            f"   {'no term' if width is None else f'{width:.0f}':>7s}"
+            f" {slab_weight:+8.4f} "
+            + " ".join(
+                f"{f'{accuracy:.3f}/{loss:.3f}':>22s}"
+                for accuracy, loss in scores.values()
+            )
+        )
     if args.export_global:
         args.export_global.parent.mkdir(parents=True, exist_ok=True)
         args.export_global.write_text(
@@ -535,6 +661,10 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": global_weights.tolist(),
                     "temperature": {"scale": global_scale, "depth_rate": global_rate},
+                    "slab_angle": {
+                        "weight": slab_weights[SLAB_MATCH_WIDTH],
+                        "match_width": SLAB_MATCH_WIDTH,
+                    },
                 },
                 indent=1,
             )

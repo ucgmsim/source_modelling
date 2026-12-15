@@ -1,4 +1,6 @@
 import dataclasses
+import json
+from pathlib import Path
 
 import hypothesis.strategies as st
 import numpy as np
@@ -527,6 +529,221 @@ def test_global_classifier():
         community_fault_model.get_community_fault_model("global")
 
 
+nodal_planes = st.builds(
+    NodalPlane,
+    strike=st.floats(0.0, 360.0),
+    dip=st.floats(0.0, 90.0),
+    rake=st.floats(-180.0, 180.0),
+)
+
+
+@pytest.fixture(scope="module")
+def global_classifier() -> focal_mechanism.CMTClassifier:
+    return focal_mechanism.CMTClassifier.load("global")
+
+
+def without_slab_angle(
+    classifier: focal_mechanism.CMTClassifier,
+) -> focal_mechanism.CMTClassifier:
+    return focal_mechanism.CMTClassifier(
+        classifier.segments,
+        classifier.slab_model,
+        classifier.weights,
+        classifier.temperature_scale,
+        classifier.temperature_depth_rate,
+        classifier.moho_model,
+    )
+
+
+# GCMT C202208080344A, on the central Chilean interface. The first plane is 18
+# degrees from the slab and the second 80.
+CHILE_CENTROID = [-32.77, -71.90, 22.4]
+CHILE_SLAB_PLANE = NodalPlane(333.0, 32.0, 64.0)
+CHILE_STEEP_PLANE = NodalPlane(183.0, 62.0, 105.0)
+
+
+def test_slab_angle_decides_chilean_interface_event(
+    global_classifier: focal_mechanism.CMTClassifier,
+):
+    planes = (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)
+    # The mapped faults alone slightly prefer the plane that dips seaward.
+    assert (
+        without_slab_angle(global_classifier).most_likely_nodal_plane(
+            CHILE_CENTROID, *planes
+        )
+        == CHILE_STEEP_PLANE
+    )
+    for order in (planes, planes[::-1]):
+        assert (
+            global_classifier.most_likely_nodal_plane(CHILE_CENTROID, *order)
+            == CHILE_SLAB_PLANE
+        )
+    assert global_classifier.nodal_plane_1_probability(CHILE_CENTROID, *planes) > 0.75
+
+
+@pytest.mark.parametrize(
+    "lat, lon, zone",
+    [
+        (-32.77, -71.90, "sam"),
+        (38.3, 142.5, "kur"),
+        (-1.0, 98.5, "sum"),
+        (16.5, -99.5, "cam"),
+        (57.0, -153.0, "alu"),
+        (-39.5, 178.0, "ker"),
+    ],
+)
+def test_slab_parallel_thrust_is_preferred(
+    global_classifier: focal_mechanism.CMTClassifier, lat: float, lon: float, zone: str
+):
+    slab = global_classifier.slab_model.query(lat, lon, 20.0)
+    assert slab.zone == zone
+    thrust = NodalPlane(slab.strike, slab.dip, slab.seismogenic_zone.rake)
+    normal = focal_mechanism._plane_normal(thrust.strike, thrust.dip)
+    slip = focal_mechanism._slip_vector(*thrust)
+    auxiliary = focal_mechanism._plane_from_normal_and_slip(slip, normal)
+    centroid = [lat, lon, slab.depth]
+    assert (
+        global_classifier.most_likely_nodal_plane(centroid, auxiliary, thrust) == thrust
+    )
+    contribution = global_classifier.nodal_plane_contributions(
+        centroid, thrust, auxiliary
+    )["slab_angle"]
+    # P(interface) and the mechanism match are 1, and the planes are 90 degrees apart.
+    assert global_classifier.slab_angle_term is not None
+    assert contribution == pytest.approx(-90 * global_classifier.slab_angle_term.weight)
+
+
+@pytest.mark.parametrize(
+    "centroid",
+    [
+        CHILE_CENTROID,
+        [-33.0, -60.0, 10.0],  # No slab
+        [-32.77, -71.90, 2.0],  # Above the interface
+    ],
+)
+@given(plane=nodal_planes)
+def test_slab_angle_contributions(
+    global_classifier: focal_mechanism.CMTClassifier,
+    centroid: list[float],
+    plane: NodalPlane,
+):
+    planes = focal_mechanism.nodal_planes_from_tensor(
+        focal_mechanism.moment_tensor(plane)
+    )
+    contributions = global_classifier.nodal_plane_contributions(centroid, *planes)
+    swapped = global_classifier.nodal_plane_contributions(centroid, *planes[::-1])
+    assert list(contributions) == [
+        *focal_mechanism.NODAL_PLANE_FEATURE_NAMES,
+        focal_mechanism.SLAB_ANGLE_FEATURE_NAME,
+    ]
+    assert swapped == {name: -value for name, value in contributions.items()}
+    p = global_classifier.nodal_plane_1_probability(centroid, *planes)
+    assert np.log(p / (1 - p)) == pytest.approx(sum(contributions.values()), abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "centroid, planes",
+    [
+        # No slab: the Pampas, and Christchurch.
+        ([-33.0, -60.0, 10.0], (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)),
+        ([-43.5, 172.6, 10.0], (PLANE_1, PLANE_2)),
+        # Upper plate crust more than `FLEX_ZONE_KM` above the slab (Santiago).
+        ([*SANTIAGO, 10.0], (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)),
+        # Below the seismogenic zone.
+        ([-32.77, -71.90, 90.0], (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)),
+    ],
+)
+def test_slab_angle_is_zero_away_from_the_interface(
+    global_classifier: focal_mechanism.CMTClassifier,
+    centroid: list[float],
+    planes: tuple[NodalPlane, NodalPlane],
+):
+    contributions = global_classifier.nodal_plane_contributions(centroid, *planes)
+    assert contributions.pop("slab_angle") == 0.0
+    faults_only = without_slab_angle(global_classifier)
+    assert contributions == faults_only.nodal_plane_contributions(centroid, *planes)
+    assert global_classifier.nodal_plane_1_probability(
+        centroid, *planes
+    ) == faults_only.nodal_plane_1_probability(centroid, *planes)
+
+
+def test_slab_angle_difference():
+    slab = slab2.SlabQuery(
+        20.0, 20.0, 0.0, seismogenic_zone=slab2.SeismogenicZone(40.0, 90.0)
+    )
+    auxiliary = NodalPlane(180.0, 70.0, 90.0)
+
+    def difference(plane: NodalPlane, other: NodalPlane, width: float) -> float:
+        return focal_mechanism.slab_angle_difference(slab, 0.5, plane, other, width)
+
+    # Slab-parallel thrust: half of the 90 degrees between the planes.
+    thrust = NodalPlane(0.0, 20.0, 90.0)
+    assert difference(thrust, auxiliary, 25.0) == pytest.approx(-45.0)
+    # Both angles of the better plane are 10 degrees.
+    steeper = NodalPlane(0.0, 30.0, 90.0)
+    steeper_auxiliary = NodalPlane(180.0, 60.0, 90.0)
+    assert difference(steeper, steeper_auxiliary, np.inf) == pytest.approx(-35.0)
+    assert difference(steeper, steeper_auxiliary, 10.0) == pytest.approx(
+        -35.0 * np.exp(-0.5)
+    )
+    # The slip counts too: 40 degrees of rake.
+    oblique = NodalPlane(0.0, 20.0, 50.0)
+    assert difference(oblique, auxiliary, 40.0) == pytest.approx(-45.0 * np.exp(-0.5))
+    # Normal faulting on the slab's own plane slips the other way.
+    normal_faulting = (NodalPlane(0.0, 20.0, -90.0), NodalPlane(180.0, 70.0, -90.0))
+    assert difference(*normal_faulting, np.inf) == pytest.approx(-45.0)
+    assert difference(*normal_faulting, 25.0) == pytest.approx(0.0, abs=0.1)
+    # Without a slab there is nothing to compare with.
+    no_slab = slab2.SlabQuery(np.nan, np.nan, np.nan)
+    assert (
+        focal_mechanism.slab_angle_difference(no_slab, 0.5, thrust, auxiliary, 25.0)
+        == 0.0
+    )
+
+
+def test_slab_angle_difference_is_continuous_through_vertical():
+    # A plane that steepens through the vertical flips its strike and rake
+    # convention, not its mechanism.
+    slab = slab2.SlabQuery(20.0, 60.0, 0.0)
+    before, after = (
+        focal_mechanism.slab_angle_difference(
+            slab, 1.0, plane, NodalPlane(270.0, 90.0, 0.0), 25.0
+        )
+        for plane in (NodalPlane(0.0, 89.999, 90.0), NodalPlane(180.0, 89.999, -90.0))
+    )
+    assert before != pytest.approx(0.0, abs=1.0)
+    assert before == pytest.approx(after, abs=0.01)
+
+
+def test_nz_model_has_no_slab_angle(classifier: focal_mechanism.CMTClassifier):
+    assert classifier.slab_angle_term is None
+    contributions = classifier.nodal_plane_contributions(CENTROID, PLANE_1, PLANE_2)
+    assert list(contributions) == focal_mechanism.NODAL_PLANE_FEATURE_NAMES
+    # The value before the slab angle term was added.
+    assert classifier.nodal_plane_1_probability(
+        CENTROID, PLANE_1, PLANE_2
+    ) == pytest.approx(0.8217308720976633, abs=1e-12)
+
+
+def test_model_file_without_slab_angle(
+    global_classifier: focal_mechanism.CMTClassifier, tmp_path: Path
+):
+    region = regions.get_region("global")
+    model = json.loads(region.nodal_plane_model_path.read_text())
+    slab_angle = model.pop("slab_angle")
+    assert global_classifier.slab_angle_term == focal_mechanism.SlabAngleTerm(
+        **slab_angle
+    )
+    old_file = tmp_path / "nodal_plane_model.json"
+    old_file.write_text(json.dumps(model))
+    old = focal_mechanism.CMTClassifier.from_faults(region.load_faults(), old_file)
+    assert old.slab_angle_term is None
+    planes = (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)
+    assert old.nodal_plane_contributions(CHILE_CENTROID, *planes) == without_slab_angle(
+        global_classifier
+    ).nodal_plane_contributions(CHILE_CENTROID, *planes)
+
+
 def test_misfit_difference_is_the_difference_of_plane_misfits():
     index = focal_mechanism.CMTClassifier.load().segments
     lat, lon, depth = CENTROID
@@ -541,14 +758,6 @@ def test_classifier_load_with_fallback(classifier: focal_mechanism.CMTClassifier
     assert focal_mechanism.CMTClassifier.load("xx", fallback="nz") is classifier
     with pytest.raises(KeyError, match="Unknown region 'xx'"):
         focal_mechanism.CMTClassifier.load("xx")
-
-
-nodal_planes = st.builds(
-    NodalPlane,
-    strike=st.floats(0.0, 360.0),
-    dip=st.floats(0.0, 90.0),
-    rake=st.floats(-180.0, 180.0),
-)
 
 
 def assert_planes_of(

@@ -54,13 +54,24 @@ def _fit_weights(differences: np.ndarray) -> np.ndarray:
 
 
 def _cross_validate(
-    differences: np.ndarray, groups: np.ndarray, n_splits: int = 5, repeats: int = 10
+    differences: np.ndarray,
+    groups: np.ndarray,
+    n_splits: int = 5,
+    repeats: int = 10,
+    fit_to: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Out-of-fold plane 1 log-odds from grouped cross-validation, one row per repeat."""
+    """Out-of-fold plane 1 log-odds from grouped cross-validation, one row per repeat.
+
+    The weights are fitted to the training events in the mask ``fit_to`` (all
+    by default). The folds depend on the groups alone, so the log-odds of
+    terms fitted to different events can be added.
+    """
     log_odds = np.zeros((repeats, len(differences)))
     for repeat in range(repeats):
         folds = GroupKFold(n_splits=n_splits, shuffle=True, random_state=repeat)
         for train, test in folds.split(differences, groups=groups):
+            if fit_to is not None:
+                train = train[fit_to[train]]
             log_odds[repeat, test] = differences[test] @ _fit_weights(
                 differences[train]
             )
