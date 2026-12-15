@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import json
 from pathlib import Path
@@ -53,32 +54,24 @@ def test_contributions_sum_to_log_odds(classifier: focal_mechanism.CMTClassifier
 
 def test_deeper_centroid_is_less_confident(
     classifier: focal_mechanism.CMTClassifier,
-    global_classifier: focal_mechanism.CMTClassifier,
 ):
     depths = [0.0, 50.0, 200.0]
     temperature = focal_mechanism.depth_temperature(
         depths, classifier.temperature_scale, classifier.temperature_depth_rate
     )
     assert np.all(np.diff(temperature) < 0)
-    untempered = focal_mechanism.CMTClassifier(
-        classifier.segments, classifier.slab_model, classifier.weights
-    )
+    untempered = copy.copy(classifier)
+    untempered.temperature_scale, untempered.temperature_depth_rate = 1.0, 0.0
     for depth, expected in zip(depths, temperature):
         centroid = [*CENTROID[:2], depth]
         contributions = classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)
+        raw = untempered.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)
         # The temperature scales the fault terms, not the slab angle term.
-        slab_angle = contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME)
-        assert (
-            slab_angle
-            == global_classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)[
-                "slab_angle"
-            ]
+        name = focal_mechanism.SLAB_ANGLE_FEATURE_NAME
+        assert contributions.pop(name) == raw.pop(name)
+        assert sum(contributions.values()) == pytest.approx(
+            expected * sum(raw.values())
         )
-        log_odds = sum(contributions.values())
-        untempered_log_odds = sum(
-            untempered.nodal_plane_contributions(centroid, PLANE_1, PLANE_2).values()
-        )
-        assert log_odds == pytest.approx(expected * untempered_log_odds)
 
 
 def test_centroid_without_depth_warns(classifier: focal_mechanism.CMTClassifier):
@@ -556,14 +549,9 @@ def global_classifier() -> focal_mechanism.CMTClassifier:
 def without_slab_angle(
     classifier: focal_mechanism.CMTClassifier,
 ) -> focal_mechanism.CMTClassifier:
-    return focal_mechanism.CMTClassifier(
-        classifier.segments,
-        classifier.slab_model,
-        classifier.weights,
-        classifier.temperature_scale,
-        classifier.temperature_depth_rate,
-        classifier.moho_model,
-    )
+    faults_only = copy.copy(classifier)
+    faults_only.slab_angle_term = None
+    return faults_only
 
 
 # GCMT C202208080344A, on the central Chilean interface. The first plane is 18
@@ -618,7 +606,7 @@ def test_slab_parallel_thrust_is_preferred(
     )
     contribution = global_classifier.nodal_plane_contributions(
         centroid, thrust, auxiliary
-    )["slab_angle"]
+    )[focal_mechanism.SLAB_ANGLE_FEATURE_NAME]
     # P(interface) and the mechanism match are 1, and the planes are 90 degrees apart.
     assert global_classifier.slab_angle_term is not None
     assert contribution == pytest.approx(-90 * global_classifier.slab_angle_term.weight)
@@ -670,12 +658,9 @@ def test_slab_angle_is_zero_away_from_the_interface(
     planes: tuple[NodalPlane, NodalPlane],
 ):
     contributions = global_classifier.nodal_plane_contributions(centroid, *planes)
-    assert contributions.pop("slab_angle") == 0.0
+    assert contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME) == 0.0
     faults_only = without_slab_angle(global_classifier)
     assert contributions == faults_only.nodal_plane_contributions(centroid, *planes)
-    assert global_classifier.nodal_plane_1_probability(
-        centroid, *planes
-    ) == faults_only.nodal_plane_1_probability(centroid, *planes)
 
 
 def test_slab_angle_difference():

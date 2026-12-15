@@ -1144,8 +1144,6 @@ class CMTClassifier:
     ) -> float:
         """`slab_angle_difference` at a centroid, with one slab query."""
         slab = self.slab_model.query(lat, lon, depth)
-        if not slab.present:
-            return 0.0
         probabilities = self._tectonic_type_probabilities(
             lat, lon, depth, slab, [plane_1, plane_2]
         )

@@ -26,11 +26,8 @@ out-of-fold log-odds. The weights and temperature are exported to
 
 The slab angle term (`source_modelling.focal_mechanism.SlabAngleTerm`) is
 copied from the packaged global model, so export that first
-(``scripts/evaluate_fault_model_transfer.py``). It is fitted to interface
-events outside New Zealand, because most of the labelled events typed
-interface are labelled on the plane further from the slab. The term
-therefore lowers the accuracy on these labels; it is there on physical
-grounds.
+(``scripts/evaluate_fault_model_transfer.py``). It lowers the accuracy on
+these labels; see `source_modelling.focal_mechanism` for why it is there.
 """
 
 import argparse
@@ -44,7 +41,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
 
 from source_modelling import focal_mechanism as fm
-from source_modelling import regions
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
 from source_modelling.slab2 import SlabModel
 
@@ -120,11 +116,17 @@ def main() -> None:
     # Plane 1 - plane 2 misfits for every event.
     columns = ["Latitude", "Longitude", "CD"]
     columns += ["strike1", "dip1", "rake1", "strike2", "dip2", "rake2"]
+    events = [
+        (centroid, NodalPlane(*plane_1), NodalPlane(*plane_2))
+        for centroid, plane_1, plane_2 in labelled[columns]
+        .to_numpy(float)
+        .reshape(-1, 3, 3)
+        .tolist()
+    ]
     differences = np.array(
         [
-            segments.plane_misfits(lat, lon, depth, NodalPlane(*planes[:3]))
-            - segments.plane_misfits(lat, lon, depth, NodalPlane(*planes[3:]))
-            for lat, lon, depth, *planes in labelled[columns].to_numpy(float).tolist()
+            segments.misfit_difference(*centroid, plane_1, plane_2)
+            for centroid, plane_1, plane_2 in events
         ]
     )
     groups = (
@@ -169,8 +171,8 @@ def main() -> None:
             f"{before:.3f} -> {after:.3f}; {np.mean(log_odds[:, in_bin] >= 0):.3f}"
         )
 
-    with regions.get_region("global").nodal_plane_model_path.open() as handle:
-        slab_angle = json.load(handle)["slab_angle"]
+    slab_angle_term = fm.CMTClassifier.load("global").slab_angle_term
+    assert slab_angle_term is not None
     classifier = fm.CMTClassifier(
         segments,
         SlabModel.load(),
@@ -178,21 +180,20 @@ def main() -> None:
         scale,
         depth_rate,
         fm.MohoModel.load(),
-        fm.SlabAngleTerm(**slab_angle),
+        slab_angle_term,
     )
-    slab_log_odds = np.zeros(len(labelled))
-    is_interface = np.zeros(len(labelled), dtype=bool)
-    for i, (lat, lon, centroid_depth, *planes) in enumerate(
-        labelled[columns].to_numpy(float).tolist()
-    ):
-        event = ([lat, lon, centroid_depth], NodalPlane(*planes[:3]))
-        auxiliary = NodalPlane(*planes[3:])
-        slab_log_odds[i] = classifier.nodal_plane_contributions(*event, auxiliary)[
-            fm.SLAB_ANGLE_FEATURE_NAME
+    slab_log_odds = np.array(
+        [
+            classifier.nodal_plane_contributions(*event)[fm.SLAB_ANGLE_FEATURE_NAME]
+            for event in events
         ]
-        is_interface[i] = (
-            classifier.tectonic_type(*event, auxiliary) is fm.TectonicType.INTERFACE
-        )
+    )
+    is_interface = np.array(
+        [
+            classifier.tectonic_type(*event) is fm.TectonicType.INTERFACE
+            for event in events
+        ]
+    )
     print("CV accuracy/log-loss without -> with the slab angle term:")
     without = temperature * log_odds
     for name, mask in (
@@ -216,7 +217,7 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": weights.tolist(),
                     "temperature": {"scale": scale, "depth_rate": depth_rate},
-                    "slab_angle": slab_angle,
+                    "slab_angle": slab_angle_term._asdict(),
                 },
                 handle,
                 indent=1,

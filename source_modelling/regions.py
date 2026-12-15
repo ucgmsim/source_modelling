@@ -39,11 +39,9 @@ against the New Zealand CFM (see `source_modelling.focal_mechanism`). The
 ``global`` region has its own weights, fitted to New Zealand and worldwide
 (SRCMOD) events against the GAF-DB, because the New Zealand weights are
 overconfident with the coarser GAF-DB (see
-``scripts/evaluate_fault_model_transfer.py``). Both have the same slab angle
-term (`source_modelling.focal_mechanism.SlabAngleTerm`), fitted to the SRCMOD
-interface events outside New Zealand. A region without its own fit uses the model of its fault model
-format: the New Zealand one for a community fault model, the global one for
-a GAF-DB file.
+``scripts/evaluate_fault_model_transfer.py``). A region without its own fit
+uses the model of its fault model format: the New Zealand one for a
+community fault model, the global one for a GAF-DB file.
 """
 
 from __future__ import annotations
