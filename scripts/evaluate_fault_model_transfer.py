@@ -46,7 +46,6 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -277,26 +276,18 @@ def read_srcmod(fsp_dir: Path) -> pd.DataFrame:
     return pd.DataFrame(events)
 
 
-def _centroids_and_planes(
-    events: pd.DataFrame,
-) -> Iterator[tuple[float, float, float, NodalPlane, NodalPlane]]:
-    """Latitude, longitude, depth, fault plane and auxiliary plane of each event."""
-    return zip(
-        events.lat.to_numpy(float).tolist(),
-        events.lon.to_numpy(float).tolist(),
-        events.depth.to_numpy(float).tolist(),
-        events.fault.tolist(),
-        events.auxiliary.tolist(),
-        strict=True,
-    )
-
-
 def differences(segments: fm.FaultSegmentIndex, events: pd.DataFrame) -> np.ndarray:
     """Fault plane minus auxiliary plane misfits, one row per event."""
     return np.array(
         [
-            segments.misfit_difference(lat, lon, depth, fault, auxiliary)
-            for lat, lon, depth, fault, auxiliary in _centroids_and_planes(events)
+            segments.misfit_difference(
+                event["lat"],
+                event["lon"],
+                event["depth"],
+                event["fault"],
+                event["auxiliary"],
+            )
+            for _, event in events.iterrows()
         ]
     )
 
@@ -307,8 +298,17 @@ def slab_angle_differences(
     """Slab angle feature of the fault plane against the auxiliary, one row per event."""
     return np.array(
         [
-            [classifier._slab_angle_difference(*event, match_width)]
-            for event in _centroids_and_planes(events)
+            [
+                classifier._slab_angle_difference(
+                    event["lat"],
+                    event["lon"],
+                    event["depth"],
+                    event["fault"],
+                    event["auxiliary"],
+                    match_width,
+                )
+            ]
+            for _, event in events.iterrows()
         ]
     )
 
@@ -574,9 +574,13 @@ def main() -> None:
     )
     is_interface = np.array(
         [
-            classifier.tectonic_type([lat, lon, depth], fault, auxiliary)
+            classifier.tectonic_type(
+                [event["lat"], event["lon"], event["depth"]],
+                event["fault"],
+                event["auxiliary"],
+            )
             is fm.TectonicType.INTERFACE
-            for lat, lon, depth, fault, auxiliary in _centroids_and_planes(gem_events)
+            for _, event in gem_events.iterrows()
         ]
     )
     fit_to = is_interface & ~is_nz
