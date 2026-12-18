@@ -23,6 +23,11 @@ so the log-odds are then scaled by a depth temperature
 (`source_modelling.focal_mechanism.depth_temperature`) fitted to the
 out-of-fold log-odds. The weights and temperature are exported to
 ``source_modelling/data/nz/nodal_plane_model.json``.
+
+The slab angle term (`source_modelling.focal_mechanism.SlabAngleTerm`) is
+copied from the packaged global model, so export that first
+(``scripts/evaluate_fault_model_transfer.py``). It lowers the accuracy on
+these labels; see `source_modelling.focal_mechanism` for why it is there.
 """
 
 import argparse
@@ -37,6 +42,7 @@ from sklearn.model_selection import GroupKFold
 
 from source_modelling import focal_mechanism as fm
 from source_modelling.community_fault_model import NodalPlane, get_community_fault_model
+from source_modelling.slab2 import SlabModel
 
 REPO = Path(__file__).resolve().parent.parent
 REGULARISATION = 0.03
@@ -54,13 +60,24 @@ def _fit_weights(differences: np.ndarray) -> np.ndarray:
 
 
 def _cross_validate(
-    differences: np.ndarray, groups: np.ndarray, n_splits: int = 5, repeats: int = 10
+    differences: np.ndarray,
+    groups: np.ndarray,
+    n_splits: int = 5,
+    repeats: int = 10,
+    fit_to: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Out-of-fold plane 1 log-odds from grouped cross-validation, one row per repeat."""
+    """Out-of-fold plane 1 log-odds from grouped cross-validation, one row per repeat.
+
+    The weights are fitted to the training events in the mask ``fit_to`` (all
+    by default). The folds depend on the groups alone, so the log-odds of
+    terms fitted to different events can be added.
+    """
     log_odds = np.zeros((repeats, len(differences)))
     for repeat in range(repeats):
         folds = GroupKFold(n_splits=n_splits, shuffle=True, random_state=repeat)
         for train, test in folds.split(differences, groups=groups):
+            if fit_to is not None:
+                train = train[fit_to[train]]
             log_odds[repeat, test] = differences[test] @ _fit_weights(
                 differences[train]
             )
@@ -99,11 +116,17 @@ def main() -> None:
     # Plane 1 - plane 2 misfits for every event.
     columns = ["Latitude", "Longitude", "CD"]
     columns += ["strike1", "dip1", "rake1", "strike2", "dip2", "rake2"]
+    events = [
+        (centroid, NodalPlane(*plane_1), NodalPlane(*plane_2))
+        for centroid, plane_1, plane_2 in labelled[columns]
+        .to_numpy(float)
+        .reshape(-1, 3, 3)
+        .tolist()
+    ]
     differences = np.array(
         [
-            segments.plane_misfits(lat, lon, depth, NodalPlane(*planes[:3]))
-            - segments.plane_misfits(lat, lon, depth, NodalPlane(*planes[3:]))
-            for lat, lon, depth, *planes in labelled[columns].to_numpy(float).tolist()
+            segments.misfit_difference(*centroid, plane_1, plane_2)
+            for centroid, plane_1, plane_2 in events
         ]
     )
     groups = (
@@ -148,6 +171,44 @@ def main() -> None:
             f"{before:.3f} -> {after:.3f}; {np.mean(log_odds[:, in_bin] >= 0):.3f}"
         )
 
+    slab_angle_term = fm.CMTClassifier.load("global").slab_angle_term
+    assert slab_angle_term is not None
+    classifier = fm.CMTClassifier(
+        segments,
+        SlabModel.load(),
+        weights,
+        scale,
+        depth_rate,
+        fm.MohoModel.load(),
+        slab_angle_term,
+    )
+    slab_log_odds = np.array(
+        [
+            classifier.nodal_plane_contributions(*event)[fm.SLAB_ANGLE_FEATURE_NAME]
+            for event in events
+        ]
+    )
+    is_interface = np.array(
+        [
+            classifier.tectonic_type(*event) is fm.TectonicType.INTERFACE
+            for event in events
+        ]
+    )
+    print("CV accuracy/log-loss without -> with the slab angle term:")
+    without = temperature * log_odds
+    for name, mask in (
+        ("all", np.ones_like(is_interface)),
+        ("interface", is_interface),
+        ("not interface", ~is_interface),
+    ):
+        print(
+            f"  {name:14s} (n={mask.sum():3d}): "
+            + " -> ".join(
+                f"{np.mean(z[:, mask] >= 0):.3f}/{_log_loss(z[:, mask]):.3f}"
+                for z in (without, without + slab_log_odds)
+            )
+        )
+
     if not args.no_export:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with open(args.output_dir / "nodal_plane_model.json", "w") as handle:
@@ -156,6 +217,7 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": weights.tolist(),
                     "temperature": {"scale": scale, "depth_rate": depth_rate},
+                    "slab_angle": slab_angle_term._asdict(),
                 },
                 handle,
                 indent=1,

@@ -40,8 +40,8 @@ against the New Zealand CFM (see `source_modelling.focal_mechanism`). The
 (SRCMOD) events against the GAF-DB, because the New Zealand weights are
 overconfident with the coarser GAF-DB (see
 ``scripts/evaluate_fault_model_transfer.py``). A region without its own fit
-uses the weights of its fault model format: the New Zealand weights for a
-community fault model, the global weights for a GAF-DB file.
+uses the model of its fault model format: the New Zealand one for a
+community fault model, the global one for a GAF-DB file.
 """
 
 from __future__ import annotations
@@ -131,10 +131,10 @@ class Region:
         the file. A file in a geographic CRS needs one. Only for
         `FaultModelFormat.CFM`.
     nodal_plane_model_file : str | Path | None, optional
-        JSON nodal plane model (weights and depth temperature). None for
-        the packaged model of the fault model format
-        (`DEFAULT_NODAL_PLANE_MODEL_FILES`): for a community fault model the
-        New Zealand weights, for a GAF-DB file the global weights.
+        JSON nodal plane model (weights, depth temperature and optionally
+        a slab angle term). None for the packaged model of the fault model
+        format (`DEFAULT_NODAL_PLANE_MODEL_FILES`): the New Zealand one for a
+        community fault model, the global one for a GAF-DB file.
     fault_model_format : FaultModelFormat, optional
         The format of ``fault_model_file``, `FaultModelFormat.CFM` by
         default. A string such as ``"gem"`` is converted.
