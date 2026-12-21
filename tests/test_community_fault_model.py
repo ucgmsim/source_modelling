@@ -94,7 +94,7 @@ def test_line_segment_strike(point_b: list[float], expected: float):
 def test_most_likely_nodal_plane():
     solutions = pd.read_csv("tests/data/nodal_plane_labels.csv")
     model = community_fault_model.get_community_fault_model()
-    correct = 0
+    correct = 0.0
     for _, solution in solutions.iterrows():
         nodal_plane_1 = NodalPlane(
             solution["strike1"], solution["dip1"], solution["rake1"]
@@ -102,22 +102,24 @@ def test_most_likely_nodal_plane():
         nodal_plane_2 = NodalPlane(
             solution["strike2"], solution["dip2"], solution["rake2"]
         )
-        if (
-            community_fault_model.most_likely_nodal_plane(
-                model,
-                np.array([solution["Latitude"], solution["Longitude"], solution["CD"]]),
-                nodal_plane_1,
-                nodal_plane_2,
-            )
-            == nodal_plane_1
-        ):
-            correct += 1
+        centroid = np.array(
+            [solution["Latitude"], solution["Longitude"], solution["CD"]]
+        )
+        # Both orders, so that a tie (which goes to the first plane) counts
+        # as half right.
+        for order in ((nodal_plane_1, nodal_plane_2), (nodal_plane_2, nodal_plane_1)):
+            if (
+                community_fault_model.most_likely_nodal_plane(model, centroid, *order)
+                == nodal_plane_1
+            ):
+                correct += 0.5
 
-    # The fault terms alone have a grouped cross-validation accuracy of ~0.86
-    # and score 316/364 on their own training labels. The slab angle term
-    # takes that to 309 and the fault term gate to 299: most of the events
-    # typed interface are labelled on the plane further from the slab.
-    assert correct >= 295
+    # The crustal expert alone has a grouped cross-validation accuracy of
+    # ~0.86 and scores 316/364 on its own training labels; the slab angle term
+    # took that to 309. The mixture of experts scores 262.5: the 99 events
+    # certain to be intraslab are ties, and most of the events typed interface
+    # are labelled on the plane further from the slab.
+    assert correct >= 258
 
 
 def _trace_with_strike(target_strike: float) -> np.ndarray:

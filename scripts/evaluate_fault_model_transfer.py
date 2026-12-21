@@ -16,17 +16,16 @@ other tectonic settings. This script compares
 3. the weights fitted to each data set (bootstrap intervals), and a pooled
    model with shared weights against one with separate weights per data
    set;
-4. the packaged global model: weights pooled over every event scored against
-   the GAF-DB, plus a slab angle term
-   (`source_modelling.focal_mechanism.SlabAngleTerm`) fitted to the SRCMOD
-   interface events only (see `source_modelling.focal_mechanism` for why).
-   The table of match widths shows how the term's accuracy depends on
-   `SLAB_MATCH_WIDTH`, which was chosen by hand. As in the classifier, the
-   fault terms in the table are scaled by
-   `source_modelling.focal_mechanism.fault_term_gate`; the weights are
-   fitted to the ungated misfits, and the last row refits them to the gated
-   misfits for comparison. An accuracy counts a log-odds of exactly 0 as
-   half right.
+4. the packaged global model: a crustal expert with weights pooled over
+   every event scored against the GAF-DB, mixed with the interface expert
+   (`source_modelling.focal_mechanism.InterfaceExpert`) and a coin toss for
+   intraslab events. The table gives the accuracy and log-loss for the
+   events of each tectonic type. The interface expert's weight was fitted
+   to the SRCMOD interface events only (see
+   `source_modelling.focal_mechanism` for why), as the weight of the slab
+   angle term that preceded it, which also scaled the angle by how well the
+   mechanism matched interface slip. ``--export-global`` keeps it; the
+   table's last row refits it to the slab angle alone.
 
 Run with the ``ml`` dependency group and a directory of SRCMOD ``.fsp``
 files::
@@ -87,12 +86,6 @@ SAME_EARTHQUAKE_DAYS = 1
 """Two models are of one earthquake if their hypocentres, magnitudes and dates are this close."""
 
 BOOTSTRAP = 2000
-
-SLAB_MATCH_WIDTH = 25.0
-"""Width in degrees of the slab angle term's mechanism match, chosen by hand."""
-
-SLAB_MATCH_WIDTHS = (15.0, 20.0, 25.0, 30.0, 35.0, 45.0, np.inf)
-"""Match widths to compare; infinity is no mechanism match."""
 
 
 def _plane(normal: np.ndarray, slip: np.ndarray) -> NodalPlane:
@@ -292,27 +285,6 @@ def differences(segments: fm.FaultSegmentIndex, events: pd.DataFrame) -> np.ndar
                 event["fault"],
                 event["auxiliary"],
             )
-            for _, event in events.iterrows()
-        ]
-    )
-
-
-def slab_angle_differences(
-    classifier: fm.CMTClassifier, events: pd.DataFrame, match_width: float
-) -> np.ndarray:
-    """Slab angle feature of the fault plane against the auxiliary, one row per event."""
-    return np.array(
-        [
-            [
-                classifier._slab_angle_difference(
-                    event["lat"],
-                    event["lon"],
-                    event["depth"],
-                    event["fault"],
-                    event["auxiliary"],
-                    match_width,
-                )
-            ]
             for _, event in events.iterrows()
         ]
     )
@@ -570,98 +542,63 @@ def main() -> None:
     print("   Weights: " + " ".join(f"{w:+.3f}" for w in global_weights))
 
     print(
-        "\n   Slab angle term fitted to SRCMOD interface events, grouped CV"
-        " accuracy/log-loss:"
+        "\n   Grouped CV accuracy/log-loss of the global model by tectonic type"
+        " (the type with the highest score):"
     )
-    # Neither the tectonic type nor the slab angle uses the weights.
+    # The tectonic type does not use the weights.
     classifier = fm.CMTClassifier(
         gem, SlabModel.load(), np.zeros_like(weights), moho_model=fm.MohoModel.load()
     )
-    is_interface = np.array(
+    scores, slab_angles = train._mixture_inputs(
+        classifier,
         [
-            classifier.tectonic_type(
+            (
                 [event["lat"], event["lon"], event["depth"]],
                 event["fault"],
                 event["auxiliary"],
             )
-            is fm.TectonicType.INTERFACE
             for _, event in gem_events.iterrows()
-        ]
+        ],
     )
+    tectonic_type = scores.argmax(axis=1)
+    is_interface = tectonic_type == 1
     fit_to = is_interface & ~is_nz
-    gate = np.array(
-        [
-            fm.fault_term_gate(
-                classifier.tectonic_type_probabilities(
-                    [event["lat"], event["lon"], event["depth"]],
-                    event["fault"],
-                    event["auxiliary"],
-                )[fm.TectonicType.INTERFACE]
-            )
-            for _, event in gem_events.iterrows()
-        ]
-    )
     subsets = {
         "all": np.ones_like(is_nz),
+        "crustal": tectonic_type == 0,
+        "intraslab": tectonic_type == 2,
         "SRCMOD interface": fit_to,
         "NZ interface": is_interface & is_nz,
-        "not interface": ~is_interface,
-        "all NZ": is_nz,
     }
     print(
-        f"   {'width':>7s} {'weight':>8s} "
-        + " ".join(f"{f'{s} ({m.sum()})':>22s}" for s, m in subsets.items())
+        f"   {'':34s}"
+        + " ".join(f"{f'{s} ({m.sum()})':>20s}" for s, m in subsets.items())
     )
-    slab_angle_results: list[dict[str, Any]] = []
-    results["slab_angle"] = slab_angle_results
-
-    def report_slab_angle(
-        match_width: float | str | None, weight: float, log_odds: np.ndarray
-    ) -> None:
-        scores = {
-            subset: (
-                train._accuracy(log_odds[:, mask]),
-                train._log_loss(log_odds[:, mask]),
+    packaged = fm.CMTClassifier.load("global").interface_expert
+    assert packaged is not None
+    refit_weight = float(train._fit_weights(slab_angles[fit_to, None])[0])
+    fault_log_odds = global_temperature * gem_cv
+    rows = {
+        "crustal expert alone": sp.special.expit(fault_log_odds),
+        f"mixture, packaged {packaged.slab_angle_weight:+.4f}/deg": (
+            train._mixture_probability(
+                scores, fault_log_odds, packaged.slab_angle_weight * slab_angles
             )
-            for subset, mask in subsets.items()
-        }
-        slab_angle_results.append(
-            {"match_width": str(match_width), "weight": weight, "cv": scores}
-        )
-        if match_width is None:
-            label = "no term"
-        elif isinstance(match_width, str):
-            label = match_width
-        else:
-            label = f"{match_width:.0f}"
+        ),
+        f"mixture, refit {refit_weight:+.4f}/deg": train._mixture_probability(
+            scores,
+            fault_log_odds,
+            train._cross_validate(slab_angles[:, None], gem_groups, fit_to=fit_to),
+        ),
+    }
+    for name, probability in rows.items():
         print(
-            f"   {label:>7s} {weight:+8.4f} "
+            f"   {name:34s}"
             + " ".join(
-                f"{f'{accuracy:.3f}/{loss:.3f}':>22s}"
-                for accuracy, loss in scores.values()
+                f"{train._scores(probability[:, mask]):>20s}"
+                for mask in subsets.values()
             )
         )
-
-    fault_log_odds = gate * global_temperature * gem_cv
-    report_slab_angle(None, 0.0, fault_log_odds)
-    slab_weights = {}
-    slab_log_odds = {}
-    for width in SLAB_MATCH_WIDTHS:
-        feature = slab_angle_differences(classifier, gem_events, width)
-        slab_weights[width] = float(train._fit_weights(feature[fit_to])[0])
-        slab_log_odds[width] = train._cross_validate(feature, gem_groups, fit_to=fit_to)
-        report_slab_angle(
-            width, slab_weights[width], fault_log_odds + slab_log_odds[width]
-        )
-    refit = train._cross_validate(gate[:, None] * gem_diffs, gem_groups)
-    refit_temperature = fm.depth_temperature(
-        depth, *train._fit_temperature(refit, np.broadcast_to(depth, refit.shape))
-    )
-    report_slab_angle(
-        "refit",
-        slab_weights[SLAB_MATCH_WIDTH],
-        refit_temperature * refit + slab_log_odds[SLAB_MATCH_WIDTH],
-    )
     if args.export_global:
         args.export_global.parent.mkdir(parents=True, exist_ok=True)
         args.export_global.write_text(
@@ -670,9 +607,7 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": global_weights.tolist(),
                     "temperature": {"scale": global_scale, "depth_rate": global_rate},
-                    "slab_angle": fm.SlabAngleTerm(
-                        slab_weights[SLAB_MATCH_WIDTH], SLAB_MATCH_WIDTH
-                    )._asdict(),
+                    "interface_expert": packaged._asdict(),
                 },
                 indent=1,
             )
