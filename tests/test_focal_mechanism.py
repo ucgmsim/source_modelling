@@ -25,6 +25,8 @@ from tests.fault_models import SANTIAGO, UTM_19S
 CENTROID = np.array([-45.1929, 166.83, 22.0])
 PLANE_1 = NodalPlane(strike=20, dip=35, rake=79)
 PLANE_2 = NodalPlane(strike=213, dip=56, rake=98)
+# Christchurch, outside the slab footprint.
+CHRISTCHURCH = [-43.5, 172.6]
 
 
 @pytest.fixture(scope="module")
@@ -63,7 +65,8 @@ def test_deeper_centroid_is_less_confident(
     untempered = copy.copy(classifier)
     untempered.temperature_scale, untempered.temperature_depth_rate = 1.0, 0.0
     for depth, expected in zip(depths, temperature):
-        centroid = [*CENTROID[:2], depth]
+        # No slab, so the fault term gate is 1 at every depth.
+        centroid = [*CHRISTCHURCH, depth]
         contributions = classifier.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)
         raw = untempered.nodal_plane_contributions(centroid, PLANE_1, PLANE_2)
         # The temperature scales the fault terms, not the slab angle term.
@@ -561,17 +564,29 @@ CHILE_SLAB_PLANE = NodalPlane(333.0, 32.0, 64.0)
 CHILE_STEEP_PLANE = NodalPlane(183.0, 62.0, 105.0)
 
 
+def ungated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count the fault terms in full whatever the tectonic type, as before the gate."""
+    monkeypatch.setattr(focal_mechanism, "fault_term_gate", lambda _: 1.0)
+
+
 def test_slab_angle_decides_chilean_interface_event(
     global_classifier: focal_mechanism.CMTClassifier,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     planes = (CHILE_SLAB_PLANE, CHILE_STEEP_PLANE)
-    # The mapped faults alone slightly prefer the plane that dips seaward.
-    assert (
-        without_slab_angle(global_classifier).most_likely_nodal_plane(
-            CHILE_CENTROID, *planes
+    # The event is certainly interface, so the mapped faults say nothing...
+    contributions = global_classifier.nodal_plane_contributions(CHILE_CENTROID, *planes)
+    assert contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME) != 0.0
+    assert all(value == 0.0 for value in contributions.values())
+    # ... though ungated they would slightly prefer the plane that dips seaward.
+    with monkeypatch.context() as patch:
+        ungated(patch)
+        assert (
+            without_slab_angle(global_classifier).most_likely_nodal_plane(
+                CHILE_CENTROID, *planes
+            )
+            == CHILE_STEEP_PLANE
         )
-        == CHILE_STEEP_PLANE
-    )
     for order in (planes, planes[::-1]):
         assert (
             global_classifier.most_likely_nodal_plane(CHILE_CENTROID, *order)
@@ -714,6 +729,7 @@ def test_slab_angle_difference_is_continuous_through_vertical():
 def test_nz_model_has_the_global_slab_angle_term(
     classifier: focal_mechanism.CMTClassifier,
     global_classifier: focal_mechanism.CMTClassifier,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     assert classifier.slab_angle_term is not None
     assert classifier.slab_angle_term == global_classifier.slab_angle_term
@@ -722,9 +738,11 @@ def test_nz_model_has_the_global_slab_angle_term(
     centroid = [-36.9344, 179.1002, 17.0]
     steep, shallow = NodalPlane(35.0, 83.0, 96.0), NodalPlane(174.0, 9.0, 49.0)
     faults_only = without_slab_angle(classifier)
-    assert faults_only.most_likely_nodal_plane(centroid, steep, shallow) == steep
     assert classifier.most_likely_nodal_plane(centroid, steep, shallow) == shallow
-    # Without the term the New Zealand model is as it was before it.
+    ungated(monkeypatch)
+    assert faults_only.most_likely_nodal_plane(centroid, steep, shallow) == steep
+    # Without the term and the gate the New Zealand model is as it was before
+    # them.
     assert faults_only.nodal_plane_1_probability(
         CENTROID, PLANE_1, PLANE_2
     ) == pytest.approx(0.8217308720976633, abs=1e-12)
@@ -863,3 +881,114 @@ def test_nodal_planes_from_published_tensor(
 def test_nodal_planes_from_tensor_rejects_wrong_shape():
     with pytest.raises(ValueError, match="six components"):
         focal_mechanism.nodal_planes_from_tensor(np.eye(3))
+
+
+def ungated_fault_terms(
+    classifier: focal_mechanism.CMTClassifier,
+    centroid: list[float],
+    plane_1: NodalPlane,
+    plane_2: NodalPlane,
+) -> dict[str, float]:
+    """The fault terms as computed before the gate."""
+    difference = classifier.segments.misfit_difference(*centroid, plane_1, plane_2)
+    temperature = focal_mechanism.depth_temperature(
+        centroid[2], classifier.temperature_scale, classifier.temperature_depth_rate
+    )
+    return dict(
+        zip(
+            focal_mechanism.NODAL_PLANE_FEATURE_NAMES,
+            (temperature * classifier.weights * difference).tolist(),
+        )
+    )
+
+
+def test_fault_term_gate():
+    assert focal_mechanism.fault_term_gate(0.0) == 1.0
+    assert focal_mechanism.fault_term_gate(1.0) == 0.0
+    assert focal_mechanism.fault_term_gate(0.25) == 0.75
+
+
+@pytest.mark.parametrize("region", ["nz", "global"])
+@pytest.mark.parametrize(
+    "centroid", [[*CHRISTCHURCH, 10.0], [-33.0, -60.0, 10.0], [*CHRISTCHURCH, 80.0]]
+)
+@given(plane=nodal_planes)
+def test_fault_terms_are_unchanged_without_a_slab(
+    region: str, centroid: list[float], plane: NodalPlane
+):
+    classifier = focal_mechanism.CMTClassifier.load(region)
+    planes = focal_mechanism.nodal_planes_from_tensor(
+        focal_mechanism.moment_tensor(plane)
+    )
+    assert not classifier.slab_model.query(*centroid).present
+    contributions = classifier.nodal_plane_contributions(centroid, *planes)
+    assert contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME) == 0.0
+    # Bit for bit.
+    assert contributions == ungated_fault_terms(classifier, centroid, *planes)
+
+
+@pytest.mark.parametrize("depth", [5.0, 14.0, 25.0, 40.0])
+@given(plane=nodal_planes)
+def test_fault_terms_are_scaled_by_the_gate(
+    classifier: focal_mechanism.CMTClassifier, depth: float, plane: NodalPlane
+):
+    # Above, on and below the Hikurangi interface off East Cape.
+    centroid = [-37.2564, 178.9894, depth]
+    planes = focal_mechanism.nodal_planes_from_tensor(
+        focal_mechanism.moment_tensor(plane)
+    )
+    interface = classifier.tectonic_type_probabilities(centroid, *planes)[
+        TectonicType.INTERFACE
+    ]
+    contributions = classifier.nodal_plane_contributions(centroid, *planes)
+    contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME)
+    expected = ungated_fault_terms(classifier, centroid, *planes)
+    assert contributions == pytest.approx(
+        {name: (1 - interface) * value for name, value in expected.items()}
+    )
+
+
+# GeoNet 2016p665425, Mw 5.0 at 14 km in the 2016 East Cape sequence, typed
+# interface. The first plane is 89 degrees from the slab and the second 7.
+EAST_CAPE_CENTROID = [-37.2564, 178.9894, 14.0]
+EAST_CAPE_STEEP_PLANE = NodalPlane(12.0, 75.0, 92.0)
+EAST_CAPE_SLAB_PLANE = NodalPlane(186.0, 15.0, 84.0)
+
+
+def test_slab_parallel_plane_wins_on_the_interface(
+    classifier: focal_mechanism.CMTClassifier, monkeypatch: pytest.MonkeyPatch
+):
+    planes = (EAST_CAPE_STEEP_PLANE, EAST_CAPE_SLAB_PLANE)
+    slab = classifier.slab_model.query(*EAST_CAPE_CENTROID)
+    assert slab.present
+    # In the flex zone, with a mechanism like interface thrust.
+    assert abs(EAST_CAPE_CENTROID[2] - slab.depth) < focal_mechanism.FLEX_ZONE_KM
+    assert classifier.tectonic_type_probabilities(EAST_CAPE_CENTROID, *planes)[
+        TectonicType.INTERFACE
+    ] == pytest.approx(1.0)
+
+    contributions = classifier.nodal_plane_contributions(EAST_CAPE_CENTROID, *planes)
+    slab_term = contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME)
+    assert slab_term < 0
+    assert sum(contributions.values()) == pytest.approx(0.0, abs=1e-9)
+    p = classifier.nodal_plane_1_probability(EAST_CAPE_CENTROID, *planes)
+    assert np.log(p / (1 - p)) == pytest.approx(slab_term)
+    for order in (planes, planes[::-1]):
+        assert (
+            classifier.most_likely_nodal_plane(EAST_CAPE_CENTROID, *order)
+            == EAST_CAPE_SLAB_PLANE
+        )
+
+    # Ungated, the mapped faults outweigh the slab and pick the steep plane.
+    ungated(monkeypatch)
+    ungated_contributions = classifier.nodal_plane_contributions(
+        EAST_CAPE_CENTROID, *planes
+    )
+    assert ungated_contributions.pop(focal_mechanism.SLAB_ANGLE_FEATURE_NAME) == (
+        slab_term
+    )
+    assert sum(ungated_contributions.values()) > -slab_term
+    assert (
+        classifier.most_likely_nodal_plane(EAST_CAPE_CENTROID, *planes)
+        == EAST_CAPE_STEEP_PLANE
+    )

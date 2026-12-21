@@ -21,7 +21,12 @@ other tectonic settings. This script compares
    (`source_modelling.focal_mechanism.SlabAngleTerm`) fitted to the SRCMOD
    interface events only (see `source_modelling.focal_mechanism` for why).
    The table of match widths shows how the term's accuracy depends on
-   `SLAB_MATCH_WIDTH`, which was chosen by hand.
+   `SLAB_MATCH_WIDTH`, which was chosen by hand. As in the classifier, the
+   fault terms in the table are scaled by
+   `source_modelling.focal_mechanism.fault_term_gate`; the weights are
+   fitted to the ungated misfits, and the last row refits them to the gated
+   misfits for comparison. An accuracy counts a log-odds of exactly 0 as
+   half right.
 
 Run with the ``ml`` dependency group and a directory of SRCMOD ``.fsp``
 files::
@@ -584,6 +589,18 @@ def main() -> None:
         ]
     )
     fit_to = is_interface & ~is_nz
+    gate = np.array(
+        [
+            fm.fault_term_gate(
+                classifier.tectonic_type_probabilities(
+                    [event["lat"], event["lon"], event["depth"]],
+                    event["fault"],
+                    event["auxiliary"],
+                )[fm.TectonicType.INTERFACE]
+            )
+            for _, event in gem_events.iterrows()
+        ]
+    )
     subsets = {
         "all": np.ones_like(is_nz),
         "SRCMOD interface": fit_to,
@@ -599,11 +616,11 @@ def main() -> None:
     results["slab_angle"] = slab_angle_results
 
     def report_slab_angle(
-        match_width: float | None, weight: float, log_odds: np.ndarray
+        match_width: float | str | None, weight: float, log_odds: np.ndarray
     ) -> None:
         scores = {
             subset: (
-                float(np.mean(log_odds[:, mask] > 0)),
+                train._accuracy(log_odds[:, mask]),
                 train._log_loss(log_odds[:, mask]),
             )
             for subset, mask in subsets.items()
@@ -611,7 +628,12 @@ def main() -> None:
         slab_angle_results.append(
             {"match_width": str(match_width), "weight": weight, "cv": scores}
         )
-        label = "no term" if match_width is None else f"{match_width:.0f}"
+        if match_width is None:
+            label = "no term"
+        elif isinstance(match_width, str):
+            label = match_width
+        else:
+            label = f"{match_width:.0f}"
         print(
             f"   {label:>7s} {weight:+8.4f} "
             + " ".join(
@@ -620,14 +642,26 @@ def main() -> None:
             )
         )
 
-    fault_log_odds = global_temperature * gem_cv
+    fault_log_odds = gate * global_temperature * gem_cv
     report_slab_angle(None, 0.0, fault_log_odds)
     slab_weights = {}
+    slab_log_odds = {}
     for width in SLAB_MATCH_WIDTHS:
         feature = slab_angle_differences(classifier, gem_events, width)
         slab_weights[width] = float(train._fit_weights(feature[fit_to])[0])
-        slab_log_odds = train._cross_validate(feature, gem_groups, fit_to=fit_to)
-        report_slab_angle(width, slab_weights[width], fault_log_odds + slab_log_odds)
+        slab_log_odds[width] = train._cross_validate(feature, gem_groups, fit_to=fit_to)
+        report_slab_angle(
+            width, slab_weights[width], fault_log_odds + slab_log_odds[width]
+        )
+    refit = train._cross_validate(gate[:, None] * gem_diffs, gem_groups)
+    refit_temperature = fm.depth_temperature(
+        depth, *train._fit_temperature(refit, np.broadcast_to(depth, refit.shape))
+    )
+    report_slab_angle(
+        "refit",
+        slab_weights[SLAB_MATCH_WIDTH],
+        refit_temperature * refit + slab_log_odds[SLAB_MATCH_WIDTH],
+    )
     if args.export_global:
         args.export_global.parent.mkdir(parents=True, exist_ok=True)
         args.export_global.write_text(

@@ -24,6 +24,14 @@ events typed interface are labelled on the plane further from the slab. The
 term therefore lowers the accuracy on the New Zealand labels, from 0.86 to
 0.84 with the New Zealand model in grouped cross-validation.
 
+The fault terms are scaled by `fault_term_gate`, ``1 - P(interface)``. The
+mapped faults are upper plate faults and say little about which plane
+slipped on the interface, so for an event certain to be interface the slab
+angle term alone decides. Where there is no slab the gate is 1 and the
+fault terms are as fitted. The weights were fitted without the gate
+(refitting them with it was no more accurate), and the gate lowers the
+accuracy on the New Zealand labels again, to 0.82, for the same reason.
+
 The tectonic type (crustal, subduction interface or intraslab) follows the
 CatSep plausibility scores of Haynie et al. (2026) against the Slab2
 interface geometry and seismogenic zone depths (Hayes et al. 2018) and the
@@ -865,6 +873,29 @@ def depth_temperature(
     return scale * np.exp(-depth_rate * np.asarray(depth, dtype=float))
 
 
+def fault_term_gate(interface_probability: float) -> float:
+    """Multiplier on the fault terms of the nodal plane log-odds, ``1 - P(interface)``.
+
+    The mapped faults are upper plate faults, so they say little about which
+    plane slipped on the subduction interface. Intraslab events are not on
+    them either, but the fault terms still pick their planes better than
+    chance, and nothing else does, so they keep the fault terms: gating by
+    P(crustal) instead lowers the grouped cross-validation accuracy on the
+    New Zealand events typed intraslab from 0.79 to 0.59.
+
+    Parameters
+    ----------
+    interface_probability : float
+        Probability that the event is an interface earthquake.
+
+    Returns
+    -------
+    float
+        The multiplier, 1 where there is no slab.
+    """
+    return 1.0 - interface_probability
+
+
 class SlabAngleTerm(NamedTuple):
     """The slab angle term of a nodal plane model.
 
@@ -1103,21 +1134,26 @@ class CMTClassifier:
         -------
         dict[str, float]
             Log-odds contribution of each feature, including the depth
-            temperature; they sum to the log-odds. Models with a slab angle
-            term have `SLAB_ANGLE_FEATURE_NAME` as well as
-            `NODAL_PLANE_FEATURE_NAMES`.
+            temperature and, for the fault terms, `fault_term_gate`; they
+            sum to the log-odds. Models with a slab angle term have
+            `SLAB_ANGLE_FEATURE_NAME` as well as `NODAL_PLANE_FEATURE_NAMES`.
         """
         lat, lon, depth = _parse_centroid(centroid)
+        slab, interface_probability = self._slab_and_interface_probability(
+            lat, lon, depth, nodal_plane_1, nodal_plane_2
+        )
         difference = self.segments.misfit_difference(
             lat, lon, depth, nodal_plane_1, nodal_plane_2
         )
-        temperature = depth_temperature(
+        # Without a slab the interface probability is 0 and the fault terms
+        # are as fitted.
+        fault_scale = depth_temperature(
             depth, self.temperature_scale, self.temperature_depth_rate
-        )
+        ) * fault_term_gate(interface_probability)
         contributions = dict(
             zip(
                 NODAL_PLANE_FEATURE_NAMES,
-                (temperature * self.weights * difference).tolist(),
+                (fault_scale * self.weights * difference).tolist(),
             )
         )
         if self.slab_angle_term is not None:
@@ -1125,13 +1161,25 @@ class CMTClassifier:
             # No depth temperature: it says how much the mapped crustal faults
             # tell about deep events, and the interface probability already
             # ends the slab term below the seismogenic zone.
-            contributions[SLAB_ANGLE_FEATURE_NAME] = (
-                weight
-                * self._slab_angle_difference(
-                    lat, lon, depth, nodal_plane_1, nodal_plane_2, match_width
-                )
+            contributions[SLAB_ANGLE_FEATURE_NAME] = weight * slab_angle_difference(
+                slab, interface_probability, nodal_plane_1, nodal_plane_2, match_width
             )
         return contributions
+
+    def _slab_and_interface_probability(
+        self,
+        lat: float,
+        lon: float,
+        depth: float,
+        plane_1: NodalPlane,
+        plane_2: NodalPlane,
+    ) -> tuple[SlabQuery, float]:
+        """The slab at a centroid and the event's interface probability, with one slab query."""
+        slab = self.slab_model.query(lat, lon, depth)
+        probabilities = self._tectonic_type_probabilities(
+            lat, lon, depth, slab, [plane_1, plane_2]
+        )
+        return slab, probabilities[TectonicType.INTERFACE]
 
     def _slab_angle_difference(
         self,
@@ -1143,16 +1191,11 @@ class CMTClassifier:
         match_width: float,
     ) -> float:
         """`slab_angle_difference` at a centroid, with one slab query."""
-        slab = self.slab_model.query(lat, lon, depth)
-        probabilities = self._tectonic_type_probabilities(
-            lat, lon, depth, slab, [plane_1, plane_2]
+        slab, interface_probability = self._slab_and_interface_probability(
+            lat, lon, depth, plane_1, plane_2
         )
         return slab_angle_difference(
-            slab,
-            probabilities[TectonicType.INTERFACE],
-            plane_1,
-            plane_2,
-            match_width,
+            slab, interface_probability, plane_1, plane_2, match_width
         )
 
     def nodal_plane_1_probability(

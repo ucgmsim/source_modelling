@@ -28,6 +28,15 @@ The slab angle term (`source_modelling.focal_mechanism.SlabAngleTerm`) is
 copied from the packaged global model, so export that first
 (``scripts/evaluate_fault_model_transfer.py``). It lowers the accuracy on
 these labels; see `source_modelling.focal_mechanism` for why it is there.
+
+The classifier scales the fault terms by
+`source_modelling.focal_mechanism.fault_term_gate`, ``1 - P(interface)``,
+but the weights and temperature are fitted to the ungated misfits. The last
+table reports the fault terms before and after the gate, then with the slab
+angle term, and last with weights and temperature refitted to the gated
+misfits, which was no more accurate. An accuracy counts a log-odds of
+exactly 0, which the gate gives the fault terms of events certain to be
+interface, as half right.
 """
 
 import argparse
@@ -87,6 +96,11 @@ def _cross_validate(
 def _log_loss(log_odds: np.ndarray, temperature: np.ndarray | float = 1.0) -> float:
     """Mean log-loss of plane 1 log-odds (plane 1 is always the label)."""
     return float(np.mean(np.logaddexp(0.0, -temperature * log_odds)))
+
+
+def _accuracy(log_odds: np.ndarray) -> float:
+    """Accuracy of plane 1 log-odds, counting a log-odds of 0 as half right."""
+    return float(np.mean((log_odds > 0) + 0.5 * (log_odds == 0)))
 
 
 def _fit_temperature(log_odds: np.ndarray, depth: np.ndarray) -> tuple[float, float]:
@@ -194,8 +208,26 @@ def main() -> None:
             for event in events
         ]
     )
-    print("CV accuracy/log-loss without -> with the slab angle term:")
-    without = temperature * log_odds
+    gate = np.array(
+        [
+            fm.fault_term_gate(
+                classifier.tectonic_type_probabilities(*event)[
+                    fm.TectonicType.INTERFACE
+                ]
+            )
+            for event in events
+        ]
+    )
+    print(
+        "CV accuracy/log-loss of the fault terms -> gated by 1 - P(interface)"
+        " -> plus the slab angle term -> refitted to the gated misfits:"
+    )
+    ungated = temperature * log_odds
+    gated = gate * ungated
+    refit = _cross_validate(gate[:, None] * differences, groups)
+    refit_temperature = fm.depth_temperature(
+        depth, *_fit_temperature(refit, np.broadcast_to(depth, refit.shape))
+    )
     for name, mask in (
         ("all", np.ones_like(is_interface)),
         ("interface", is_interface),
@@ -204,8 +236,13 @@ def main() -> None:
         print(
             f"  {name:14s} (n={mask.sum():3d}): "
             + " -> ".join(
-                f"{np.mean(z[:, mask] >= 0):.3f}/{_log_loss(z[:, mask]):.3f}"
-                for z in (without, without + slab_log_odds)
+                f"{_accuracy(z[:, mask]):.3f}/{_log_loss(z[:, mask]):.3f}"
+                for z in (
+                    ungated,
+                    gated,
+                    gated + slab_log_odds,
+                    refit_temperature * refit + slab_log_odds,
+                )
             )
         )
 
