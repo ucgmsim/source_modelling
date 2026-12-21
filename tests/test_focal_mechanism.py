@@ -980,5 +980,51 @@ def test_intraslab_event_is_a_coin_toss(classifier: focal_mechanism.CMTClassifie
     )
     for order in (planes, planes[::-1]):
         assert classifier.nodal_plane_1_probability(centroid, *order) == 0.5
-        # The tie goes to the first plane.
-        assert classifier.most_likely_nodal_plane(centroid, *order) == order[0]
+        # The tie goes to the event's coin, whatever the order of the planes.
+        assert classifier.most_likely_nodal_plane(
+            centroid, *order
+        ) == focal_mechanism.coin_toss_nodal_plane(centroid, *planes)
+
+
+@given(
+    lat=st.floats(-90.0, 90.0),
+    lon=st.floats(-180.0, 180.0),
+    plane_1=st.tuples(
+        st.floats(0.0, 360.0), st.floats(0.0, 90.0), st.floats(-180.0, 180.0)
+    ),
+    plane_2=st.tuples(
+        st.floats(0.0, 360.0), st.floats(0.0, 90.0), st.floats(-180.0, 180.0)
+    ),
+)
+def test_coin_toss_ignores_plane_order_and_depth(
+    lat: float,
+    lon: float,
+    plane_1: tuple[float, float, float],
+    plane_2: tuple[float, float, float],
+):
+    planes = (NodalPlane(*plane_1), NodalPlane(*plane_2))
+    pick = focal_mechanism.coin_toss_nodal_plane([lat, lon], *planes)
+    assert pick in planes
+    assert focal_mechanism.coin_toss_nodal_plane([lat, lon], *planes[::-1]) == pick
+    assert focal_mechanism.coin_toss_nodal_plane([lat, lon, 35.0], *planes) == pick
+
+
+def test_coin_toss_is_even_and_does_not_favour_the_steeper_plane():
+    # A catalogue that lists the steeper plane first, as GeoNet's mostly does.
+    rng = np.random.default_rng(0)
+    events = 2000
+    steeper = 0
+    for lat, lon, strike, dip, rake in zip(
+        rng.uniform(-47.0, -34.0, events).tolist(),
+        rng.uniform(166.0, 179.0, events).tolist(),
+        rng.uniform(0.0, 360.0, events).tolist(),
+        rng.uniform(46.0, 89.0, events).tolist(),
+        rng.uniform(-180.0, 180.0, events).tolist(),
+    ):
+        steep = NodalPlane(strike, dip, rake)
+        shallow = NodalPlane((strike + 180.0) % 360.0, 90.0 - dip, rake)
+        steeper += (
+            focal_mechanism.coin_toss_nodal_plane([lat, lon], steep, shallow) == steep
+        )
+    # Three standard deviations of a fair coin over 2000 events is 67.
+    assert abs(steeper - events / 2) < 67

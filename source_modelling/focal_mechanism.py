@@ -27,9 +27,11 @@ Slab2 surface (`slab_angle`). Its weight was fitted to interface events
 outside New Zealand: most of the New Zealand events typed interface are
 labelled on the plane further from the slab. The intraslab expert is a coin
 toss: nothing known about the planes of intraslab events favours either.
-`most_likely_nodal_plane` breaks a tie (an event certainly intraslab) in
-favour of plane 1. Without a slab the event is crustal and the crustal
-expert alone decides.
+`most_likely_nodal_plane` breaks a tie (an event certainly intraslab) with
+a coin the event itself decides (`coin_toss_nodal_plane`), not by the order
+of the planes: a catalogue's order is not arbitrary (GeoNet lists the
+steeper plane first for most events). Without a slab the event is crustal
+and the crustal expert alone decides.
 
 The tectonic type (crustal, subduction interface or intraslab) follows the
 CatSep plausibility scores of Haynie et al. (2026) against the Slab2
@@ -71,7 +73,9 @@ NodalPlane(strike=20, dip=35, rake=79)
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
+import struct
 import warnings
 from collections.abc import Sequence
 from enum import Enum
@@ -912,6 +916,39 @@ class InterfaceExpert(NamedTuple):
     """Log-odds per degree of angle to the slab; negative favours the plane closer to it."""
 
 
+def coin_toss_nodal_plane(
+    centroid: npt.ArrayLike, nodal_plane_1: NodalPlane, nodal_plane_2: NodalPlane
+) -> NodalPlane:
+    """Pick one of an event's nodal planes with a fair coin the event decides.
+
+    The coin is a hash of the centroid's latitude and longitude and the two
+    planes. So the pick is the same on every run and machine, does not
+    depend on the order the planes are given in, and is even across a
+    catalogue whatever the catalogue's order of planes means.
+
+    Parameters
+    ----------
+    centroid : npt.ArrayLike
+        Centroid as (lat, lon) or (lat, lon, depth_km). The depth is not
+        used, so that the pick does not depend on whether one is given.
+    nodal_plane_1 : NodalPlane
+        First nodal plane.
+    nodal_plane_2 : NodalPlane
+        Second nodal plane.
+
+    Returns
+    -------
+    NodalPlane
+        One of the two planes.
+    """
+    lat, lon = np.asarray(centroid, dtype=float).ravel()[:2]
+    planes = sorted([nodal_plane_1, nodal_plane_2])
+    # Adding 0.0 makes -0.0 hash as 0.0.
+    values = [float(value) + 0.0 for value in (lat, lon, *planes[0], *planes[1])]
+    digest = hashlib.sha256(struct.pack("<8d", *values)).digest()
+    return planes[digest[0] & 1]
+
+
 class NodalPlaneExplanation(NamedTuple):
     """How `CMTClassifier` weighs the two nodal planes of an event.
 
@@ -1208,13 +1245,17 @@ class CMTClassifier:
         -------
         NodalPlane
             The preferred nodal plane: `nodal_plane_1` if its probability is
-            at least 0.5, so that an event certain to be intraslab (a coin
-            toss) gets `nodal_plane_1`.
+            above 0.5 and `nodal_plane_2` if it is below. At exactly 0.5 (an
+            event certain to be intraslab, or one nothing separates), the
+            plane `coin_toss_nodal_plane` picks, which does not depend on
+            the order of the planes.
         """
         probability = self.nodal_plane_1_probability(
             centroid, nodal_plane_1, nodal_plane_2
         )
-        return nodal_plane_1 if probability >= 0.5 else nodal_plane_2
+        if probability == 0.5:
+            return coin_toss_nodal_plane(centroid, nodal_plane_1, nodal_plane_2)
+        return nodal_plane_1 if probability > 0.5 else nodal_plane_2
 
     def tectonic_type_probabilities(
         self,
