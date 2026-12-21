@@ -1,28 +1,37 @@
 """Nodal plane selection and tectonic type classification for CMT solutions.
 
-The fault plane of a centroid moment tensor (CMT) solution is chosen by
-scoring both nodal planes against the nearby mapped faults of a community
-fault model (CFM): agreement in strike (with and without
-dip direction), dip and rake, and the distance from the plane's up-dip
-projection to a similarly oriented mapped trace. A logistic regression
-without intercept on the difference of the two planes' misfits gives the
-probability that plane 1 is the fault plane, so swapping the planes flips
-the answer. The log-odds are scaled by a temperature that decays with
-centroid depth, because the mapped crustal faults say less about deeper
-events. The weights and temperature are fitted with
+The fault plane of a centroid moment tensor (CMT) solution is chosen by a
+mixture of experts, one per tectonic type, weighted by the event's tectonic
+type scores (see below)::
+
+    P(plane 1) = P(crustal) P_crustal(plane 1)
+                 + P(interface) P_interface(plane 1) + P(intraslab) / 2
+
+The crustal expert scores both nodal planes against the nearby mapped
+faults of a community fault model (CFM): agreement in strike (with and
+without dip direction), dip and rake, and the distance from the plane's
+up-dip projection to a similarly oriented mapped trace. A logistic
+regression without intercept on the difference of the two planes' misfits
+gives the probability that plane 1 is the fault plane, so swapping the
+planes flips the answer. The log-odds are scaled by a temperature that
+decays with centroid depth, because the mapped crustal faults say less about
+deeper events. The weights and temperature are fitted with
 ``scripts/train_cmt_classifiers.py``. The packaged weights and temperature
 were fitted to New Zealand data: GeoNet CMT solutions with picked fault
 planes, scored against the New Zealand CFM. A region without its own fit
 (see `source_modelling.regions`) uses them.
 
-A nodal plane model can also have a slab angle term (`SlabAngleTerm`),
-added to the fault log-odds: on the subduction interface it favours the
-plane closer to the Slab2 surface, whatever the faults say. The depth
-temperature does not scale it. Both packaged models have the same term,
-fitted to interface events outside New Zealand: most of the New Zealand
-events typed interface are labelled on the plane further from the slab. The
-term therefore lowers the accuracy on the New Zealand labels, from 0.86 to
-0.84 with the New Zealand model in grouped cross-validation.
+The interface expert (`InterfaceExpert`) ignores the mapped faults, which
+are almost all upper plate faults, and favours the plane closer to the
+Slab2 surface (`slab_angle`). Its weight was fitted to interface events
+outside New Zealand: most of the New Zealand events typed interface are
+labelled on the plane further from the slab. The intraslab expert is a coin
+toss: nothing known about the planes of intraslab events favours either.
+`most_likely_nodal_plane` breaks a tie (an event certainly intraslab) with
+a coin the event itself decides (`coin_toss_nodal_plane`), not by the order
+of the planes: a catalogue's order is not arbitrary (GeoNet lists the
+steeper plane first for most events). Without a slab the event is crustal
+and the crustal expert alone decides.
 
 The tectonic type (crustal, subduction interface or intraslab) follows the
 CatSep plausibility scores of Haynie et al. (2026) against the Slab2
@@ -39,8 +48,9 @@ global. The fault model and the nodal plane weights belong to a region (see
 `source_modelling.regions`); the classifier loads the New Zealand region
 (``"nz"``) by default. The ``"global"`` region scores the planes against
 the GEM Global Active Faults Database (`source_modelling.active_faults`)
-with weights fitted to it; it is less accurate than a regional CFM (about
-0.75 against 0.84 for New Zealand events in grouped cross-validation).
+with weights fitted to it; its crustal expert is less accurate than a
+regional CFM's (about 0.77 against 0.86 for New Zealand events in grouped
+cross-validation).
 
 `nodal_planes_from_tensor` gives the nodal planes of a moment tensor's best
 double couple, for catalogues that publish only the tensor components (in
@@ -63,7 +73,9 @@ NodalPlane(strike=20, dip=35, rake=79)
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
+import struct
 import warnings
 from collections.abc import Sequence
 from enum import Enum
@@ -129,7 +141,7 @@ NODAL_PLANE_FEATURE_NAMES = [
 """Names, in order, of the per-plane misfits used by the nodal plane model."""
 
 SLAB_ANGLE_FEATURE_NAME = "slab_angle"
-"""Name of the slab angle term in `CMTClassifier.nodal_plane_contributions`."""
+"""Name of the interface expert's term in `NodalPlaneExplanation.contributions`."""
 
 
 # Licence: see "CRUST1.0 depth to Moho" in LICENCE.
@@ -865,79 +877,109 @@ def depth_temperature(
     return scale * np.exp(-depth_rate * np.asarray(depth, dtype=float))
 
 
-class SlabAngleTerm(NamedTuple):
-    """The slab angle term of a nodal plane model.
+def slab_angle(slab: SlabQuery, plane: NodalPlane) -> float:
+    """Angle in degrees between a plane and the slab surface.
 
-    It adds ``weight * slab_angle_difference(..., match_width)`` to the
-    log-odds that plane 1 is the fault plane.
-    """
-
-    weight: float
-    """Log-odds per degree of angle to the slab; negative favours the plane closer to it."""
-
-    match_width: float
-    """Width in degrees of the mechanism match (see `slab_angle_difference`)."""
-
-
-def slab_angle_difference(
-    slab: SlabQuery,
-    interface_probability: float,
-    plane_1: NodalPlane,
-    plane_2: NodalPlane,
-    match_width: float,
-) -> float:
-    """Angle of plane 1 to the slab minus that of plane 2, scaled to interface slip.
-
-    The angle is between the normals of the plane and the slab surface. The
-    difference is scaled by the interface probability and by how well the
-    mechanism matches interface slip, ``exp(-(m / match_width)**2 / 2)``.
-    Here m is the misfit of the better plane: the larger of its angle to the
-    slab and the angle of its slip vector to interface slip. The match is
-    needed because events can be typed interface by location alone, for
-    example normal faulting near the trench.
+    It is the angle between their normals, from 0 (parallel) to 90.
 
     Parameters
     ----------
     slab : SlabQuery
         The slab surface at the centroid.
-    interface_probability : float
-        Probability that the event is an interface earthquake.
-    plane_1 : NodalPlane
-        The first nodal plane.
-    plane_2 : NodalPlane
-        The second nodal plane.
-    match_width : float
-        Width of the mechanism match in degrees, infinite for no match.
+    plane : NodalPlane
+        The plane.
 
     Returns
     -------
     float
-        The scaled difference in degrees, 0 without a slab. Swapping the
-        planes flips its sign.
+        The angle in degrees, NaN without a slab.
     """
     if not slab.present:
-        return 0.0
-    slab_normal = _plane_normal(slab.strike, slab.dip)
-    interface_slip = _slip_vector(slab.strike, slab.dip, slab.seismogenic_zone.rake)
-
-    # The angles of the plane to the slab and of its slip to interface slip.
-    def slab_misfits(plane: NodalPlane) -> tuple[float, float]:
-        normal = _plane_normal(plane.strike, plane.dip)
-        slip = _slip_vector(*plane)
-        # (normal, slip) and (-normal, -slip) are the same mechanism. Take the
-        # normal on the slab normal's side, so that a plane that steepens
-        # through the vertical does not reverse its slip.
-        if normal @ slab_normal < 0:
-            normal, slip = -normal, -slip
-        return (
-            float(np.degrees(_angle_between(normal, slab_normal))),
-            float(np.degrees(_angle_between(slip, interface_slip))),
+        return np.nan
+    cosine = abs(
+        float(
+            _plane_normal(plane.strike, plane.dip)
+            @ _plane_normal(slab.strike, slab.dip)
         )
+    )
+    return float(np.degrees(np.arccos(min(cosine, 1.0))))
 
-    misfits_1, misfits_2 = slab_misfits(plane_1), slab_misfits(plane_2)
-    mechanism_misfit = min(max(misfits_1), max(misfits_2))
-    mechanism_match = float(np.exp(-0.5 * (mechanism_misfit / match_width) ** 2))
-    return interface_probability * mechanism_match * (misfits_1[0] - misfits_2[0])
+
+class InterfaceExpert(NamedTuple):
+    """The interface expert of a nodal plane model.
+
+    Its log-odds that plane 1 is the fault plane are ``slab_angle_weight``
+    times the `slab_angle` of plane 1 minus that of plane 2.
+    """
+
+    slab_angle_weight: float
+    """Log-odds per degree of angle to the slab; negative favours the plane closer to it."""
+
+
+def coin_toss_nodal_plane(
+    centroid: npt.ArrayLike, nodal_plane_1: NodalPlane, nodal_plane_2: NodalPlane
+) -> NodalPlane:
+    """Pick one of an event's nodal planes with a fair coin the event decides.
+
+    The coin is a hash of the centroid's latitude and longitude and the two
+    planes. So the pick is the same on every run and machine, does not
+    depend on the order the planes are given in, and is even across a
+    catalogue whatever the catalogue's order of planes means.
+
+    Parameters
+    ----------
+    centroid : npt.ArrayLike
+        Centroid as (lat, lon) or (lat, lon, depth_km). The depth is not
+        used, so that the pick does not depend on whether one is given.
+    nodal_plane_1 : NodalPlane
+        First nodal plane.
+    nodal_plane_2 : NodalPlane
+        Second nodal plane.
+
+    Returns
+    -------
+    NodalPlane
+        One of the two planes.
+    """
+    lat, lon = np.asarray(centroid, dtype=float).ravel()[:2]
+    planes = sorted([nodal_plane_1, nodal_plane_2])
+    # Adding 0.0 makes -0.0 hash as 0.0.
+    values = [float(value) + 0.0 for value in (lat, lon, *planes[0], *planes[1])]
+    digest = hashlib.sha256(struct.pack("<8d", *values)).digest()
+    return planes[digest[0] & 1]
+
+
+class NodalPlaneExplanation(NamedTuple):
+    """How `CMTClassifier` weighs the two nodal planes of an event.
+
+    ``probability`` is the sum over tectonic types of
+    ``tectonic_type_probabilities[t] * expert_probabilities[t]``.
+    """
+
+    tectonic_type_probabilities: dict[TectonicType, float]
+    """Weight of each expert: the event's tectonic type scores, summing to 1."""
+
+    expert_probabilities: dict[TectonicType, float]
+    """Each expert's probability that plane 1 is the fault plane."""
+
+    contributions: dict[TectonicType, dict[str, float]]
+    """Each expert's log-odds terms, summing to the logit of its probability.
+
+    The crustal expert's are in `NODAL_PLANE_FEATURE_NAMES` order and include
+    the depth temperature. The interface expert has `SLAB_ANGLE_FEATURE_NAME`
+    (none without a slab or an interface expert), and the intraslab expert
+    none.
+    """
+
+    @property
+    def probability(self) -> float:
+        """float: Probability that plane 1 is the fault plane."""
+        return float(
+            sum(
+                weight * self.expert_probabilities[tectonic_type]
+                for tectonic_type, weight in self.tectonic_type_probabilities.items()
+            )
+        )
 
 
 class CMTClassifier:
@@ -958,8 +1000,9 @@ class CMTClassifier:
         Decay rate of the log-odds multiplier per km of centroid depth.
     moho_model : MohoModel | None, optional
         Moho depth for the tectonic type, None for no Moho.
-    slab_angle_term : SlabAngleTerm | None, optional
-        Slab angle term of the nodal plane model, None for none.
+    interface_expert : InterfaceExpert | None, optional
+        Interface expert of the nodal plane model; None makes it a coin
+        toss, like the intraslab expert.
     """
 
     def __init__(
@@ -970,7 +1013,7 @@ class CMTClassifier:
         temperature_scale: float = 1.0,
         temperature_depth_rate: float = 0.0,
         moho_model: MohoModel | None = None,
-        slab_angle_term: SlabAngleTerm | None = None,
+        interface_expert: InterfaceExpert | None = None,
     ):
         """Create a classifier.
 
@@ -989,8 +1032,9 @@ class CMTClassifier:
             Decay rate of the log-odds multiplier per km of centroid depth.
         moho_model : MohoModel | None, optional
             Moho depth for the tectonic type, None for no Moho.
-        slab_angle_term : SlabAngleTerm | None, optional
-            Slab angle term of the nodal plane model, None for none.
+        interface_expert : InterfaceExpert | None, optional
+            Interface expert of the nodal plane model; None makes it a coin
+            toss, like the intraslab expert.
         """
         self.segments = segments
         self.slab_model = slab_model
@@ -998,7 +1042,7 @@ class CMTClassifier:
         self.temperature_scale = temperature_scale
         self.temperature_depth_rate = temperature_depth_rate
         self.moho_model = moho_model
-        self.slab_angle_term = slab_angle_term
+        self.interface_expert = interface_expert
 
     @classmethod
     def from_faults(
@@ -1019,9 +1063,10 @@ class CMTClassifier:
         faults : Sequence[CommunityFault | ActiveFault]
             Faults to index.
         nodal_plane_model_file : Path | Traversable
-            JSON nodal plane model: weights, depth temperature and
-            optionally the slab angle term. The slab and Moho grids are
-            global.
+            JSON nodal plane model: the crustal expert's weights and depth
+            temperature and optionally the interface expert
+            (``interface_expert``, or the weight of an older file's
+            ``slab_angle`` term). The slab and Moho grids are global.
 
         Returns
         -------
@@ -1041,7 +1086,14 @@ class CMTClassifier:
                 f"Nodal plane model {nodal_plane_model_file} does not match the"
                 " features."
             )
-        slab_angle = model.get("slab_angle")
+        if "interface_expert" in model:
+            interface_expert = InterfaceExpert(**model["interface_expert"])
+        elif "slab_angle" in model:
+            # Files before the mixture of experts: the slab angle term's weight
+            # is the interface expert's (its mechanism match is dropped).
+            interface_expert = InterfaceExpert(model["slab_angle"]["weight"])
+        else:
+            interface_expert = None
         return cls(
             FaultSegmentIndex(faults),
             SlabModel.load(),
@@ -1049,7 +1101,7 @@ class CMTClassifier:
             model["temperature"]["scale"],
             model["temperature"]["depth_rate"],
             MohoModel.load(),
-            None if slab_angle is None else SlabAngleTerm(**slab_angle),
+            interface_expert,
         )
 
     @classmethod
@@ -1081,13 +1133,13 @@ class CMTClassifier:
         """Load the classifier of a region (cached per class and region)."""
         return cls.from_faults(region.load_faults(), region.nodal_plane_model_path)
 
-    def nodal_plane_contributions(
+    def explain_nodal_planes(
         self,
         centroid: npt.ArrayLike,
         nodal_plane_1: NodalPlane,
         nodal_plane_2: NodalPlane,
-    ) -> dict[str, float]:
-        """Contribution of each feature to the log-odds that plane 1 is the fault plane.
+    ) -> NodalPlaneExplanation:
+        """Each expert's weight, probability and terms for plane 1 being the fault plane.
 
         Parameters
         ----------
@@ -1101,58 +1153,46 @@ class CMTClassifier:
 
         Returns
         -------
-        dict[str, float]
-            Log-odds contribution of each feature, including the depth
-            temperature; they sum to the log-odds. Models with a slab angle
-            term have `SLAB_ANGLE_FEATURE_NAME` as well as
-            `NODAL_PLANE_FEATURE_NAMES`.
+        NodalPlaneExplanation
+            The mixture weights, the experts' probabilities and their
+            log-odds terms.
         """
         lat, lon, depth = _parse_centroid(centroid)
+        slab = self.slab_model.query(lat, lon, depth)
+        probabilities = self._tectonic_type_probabilities(
+            lat, lon, depth, slab, [nodal_plane_1, nodal_plane_2]
+        )
+
         difference = self.segments.misfit_difference(
             lat, lon, depth, nodal_plane_1, nodal_plane_2
         )
         temperature = depth_temperature(
             depth, self.temperature_scale, self.temperature_depth_rate
         )
-        contributions = dict(
+        crustal = dict(
             zip(
                 NODAL_PLANE_FEATURE_NAMES,
                 (temperature * self.weights * difference).tolist(),
             )
         )
-        if self.slab_angle_term is not None:
-            weight, match_width = self.slab_angle_term
-            # No depth temperature: it says how much the mapped crustal faults
-            # tell about deep events, and the interface probability already
-            # ends the slab term below the seismogenic zone.
-            contributions[SLAB_ANGLE_FEATURE_NAME] = (
-                weight
-                * self._slab_angle_difference(
-                    lat, lon, depth, nodal_plane_1, nodal_plane_2, match_width
-                )
+        interface = {}
+        if slab.present and self.interface_expert is not None:
+            interface[SLAB_ANGLE_FEATURE_NAME] = (
+                self.interface_expert.slab_angle_weight
+                * (slab_angle(slab, nodal_plane_1) - slab_angle(slab, nodal_plane_2))
             )
-        return contributions
-
-    def _slab_angle_difference(
-        self,
-        lat: float,
-        lon: float,
-        depth: float,
-        plane_1: NodalPlane,
-        plane_2: NodalPlane,
-        match_width: float,
-    ) -> float:
-        """`slab_angle_difference` at a centroid, with one slab query."""
-        slab = self.slab_model.query(lat, lon, depth)
-        probabilities = self._tectonic_type_probabilities(
-            lat, lon, depth, slab, [plane_1, plane_2]
-        )
-        return slab_angle_difference(
-            slab,
-            probabilities[TectonicType.INTERFACE],
-            plane_1,
-            plane_2,
-            match_width,
+        contributions = {
+            TectonicType.CRUSTAL: crustal,
+            TectonicType.INTERFACE: interface,
+            TectonicType.SLAB: {},
+        }
+        return NodalPlaneExplanation(
+            probabilities,
+            {
+                tectonic_type: float(sp.special.expit(np.sum(list(terms.values()))))
+                for tectonic_type, terms in contributions.items()
+            },
+            contributions,
         )
 
     def nodal_plane_1_probability(
@@ -1176,12 +1216,12 @@ class CMTClassifier:
         Returns
         -------
         float
-            Probability in [0, 1] that `nodal_plane_1` is the fault plane.
+            Probability in [0, 1] that `nodal_plane_1` is the fault plane
+            (see `explain_nodal_planes`).
         """
-        contributions = self.nodal_plane_contributions(
+        return self.explain_nodal_planes(
             centroid, nodal_plane_1, nodal_plane_2
-        )
-        return float(sp.special.expit(np.sum(list(contributions.values()))))
+        ).probability
 
     def most_likely_nodal_plane(
         self,
@@ -1204,12 +1244,18 @@ class CMTClassifier:
         Returns
         -------
         NodalPlane
-            The preferred nodal plane.
+            The preferred nodal plane: `nodal_plane_1` if its probability is
+            above 0.5 and `nodal_plane_2` if it is below. At exactly 0.5 (an
+            event certain to be intraslab, or one nothing separates), the
+            plane `coin_toss_nodal_plane` picks, which does not depend on
+            the order of the planes.
         """
         probability = self.nodal_plane_1_probability(
             centroid, nodal_plane_1, nodal_plane_2
         )
-        return nodal_plane_1 if probability >= 0.5 else nodal_plane_2
+        if probability == 0.5:
+            return coin_toss_nodal_plane(centroid, nodal_plane_1, nodal_plane_2)
+        return nodal_plane_1 if probability > 0.5 else nodal_plane_2
 
     def tectonic_type_probabilities(
         self,

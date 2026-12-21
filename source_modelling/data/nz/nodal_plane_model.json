@@ -19,8 +19,7 @@
   "scale": 1.4087074861227675,
   "depth_rate": 0.004978821643570998
  },
- "slab_angle": {
-  "weight": -0.03463517486961975,
-  "match_width": 25.0
+ "interface_expert": {
+  "slab_angle_weight": -0.03463517486961975
  }
 }

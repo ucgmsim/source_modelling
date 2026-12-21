@@ -131,8 +131,9 @@ class Region:
         the file. A file in a geographic CRS needs one. Only for
         `FaultModelFormat.CFM`.
     nodal_plane_model_file : str | Path | None, optional
-        JSON nodal plane model (weights, depth temperature and optionally
-        a slab angle term). None for the packaged model of the fault model
+        JSON nodal plane model (the crustal expert's weights and depth
+        temperature and optionally the interface expert; see
+        `source_modelling.focal_mechanism.CMTClassifier.from_faults`). None for the packaged model of the fault model
         format (`DEFAULT_NODAL_PLANE_MODEL_FILES`): the New Zealand one for a
         community fault model, the global one for a GAF-DB file.
     fault_model_format : FaultModelFormat, optional

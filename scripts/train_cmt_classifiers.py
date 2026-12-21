@@ -1,4 +1,4 @@
-"""Train the nodal plane classifier.
+"""Train the crustal expert of the nodal plane classifier.
 
 Run with the ``ml`` dependency group::
 
@@ -24,10 +24,18 @@ so the log-odds are then scaled by a depth temperature
 out-of-fold log-odds. The weights and temperature are exported to
 ``source_modelling/data/nz/nodal_plane_model.json``.
 
-The slab angle term (`source_modelling.focal_mechanism.SlabAngleTerm`) is
-copied from the packaged global model, so export that first
-(``scripts/evaluate_fault_model_transfer.py``). It lowers the accuracy on
-these labels; see `source_modelling.focal_mechanism` for why it is there.
+The classifier mixes this crustal expert with an interface expert and a
+coin toss for intraslab events, weighted by the event's tectonic type
+scores (see `source_modelling.focal_mechanism`). The interface expert
+(`source_modelling.focal_mechanism.InterfaceExpert`) is copied from the
+packaged global model, so export that first
+(``scripts/evaluate_fault_model_transfer.py``). The last table gives the
+accuracy and log-loss of the crustal expert alone and of the mixture for
+the events of each tectonic type (the type with the highest score). Most of
+the events typed interface are labelled on the plane further from the slab,
+and those typed intraslab get a coin toss, so the mixture is less accurate
+on these labels than the crustal expert alone. An accuracy counts a
+probability of exactly 0.5 as half right.
 """
 
 import argparse
@@ -87,6 +95,57 @@ def _cross_validate(
 def _log_loss(log_odds: np.ndarray, temperature: np.ndarray | float = 1.0) -> float:
     """Mean log-loss of plane 1 log-odds (plane 1 is always the label)."""
     return float(np.mean(np.logaddexp(0.0, -temperature * log_odds)))
+
+
+TECTONIC_TYPES = (
+    fm.TectonicType.CRUSTAL,
+    fm.TectonicType.INTERFACE,
+    fm.TectonicType.SLAB,
+)
+"""Column order of the tectonic type scores in `_mixture_inputs`."""
+
+
+def _mixture_inputs(
+    classifier: fm.CMTClassifier,
+    events: list[tuple[list[float], NodalPlane, NodalPlane]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Tectonic type scores (in `TECTONIC_TYPES` order) and slab angle differences.
+
+    The slab angle difference is plane 1's `fm.slab_angle` minus plane 2's,
+    0 without a slab (where the interface score is 0).
+    """
+    scores = []
+    slab_angles = []
+    for centroid, plane_1, plane_2 in events:
+        probabilities = classifier.tectonic_type_probabilities(
+            centroid, plane_1, plane_2
+        )
+        scores.append([probabilities[t] for t in TECTONIC_TYPES])
+        slab = classifier.slab_model.query(*centroid)
+        slab_angles.append(
+            fm.slab_angle(slab, plane_1) - fm.slab_angle(slab, plane_2)
+            if slab.present
+            else 0.0
+        )
+    return np.array(scores), np.array(slab_angles)
+
+
+def _mixture_probability(
+    scores: np.ndarray, crustal_log_odds: np.ndarray, interface_log_odds: np.ndarray
+) -> np.ndarray:
+    """Plane 1 probability of the mixture of experts (the intraslab expert is 0.5)."""
+    return (
+        scores[:, 0] * sp.special.expit(crustal_log_odds)
+        + scores[:, 1] * sp.special.expit(interface_log_odds)
+        + scores[:, 2] * 0.5
+    )
+
+
+def _scores(probability: np.ndarray) -> str:
+    """Accuracy/log-loss of plane 1 probabilities, a probability of 0.5 half right."""
+    accuracy = np.mean((probability > 0.5) + 0.5 * (probability == 0.5))
+    log_loss = np.mean(-np.log(probability))
+    return f"{accuracy:.3f}/{log_loss:.3f}"
 
 
 def _fit_temperature(log_odds: np.ndarray, depth: np.ndarray) -> tuple[float, float]:
@@ -171,8 +230,8 @@ def main() -> None:
             f"{before:.3f} -> {after:.3f}; {np.mean(log_odds[:, in_bin] >= 0):.3f}"
         )
 
-    slab_angle_term = fm.CMTClassifier.load("global").slab_angle_term
-    assert slab_angle_term is not None
+    interface_expert = fm.CMTClassifier.load("global").interface_expert
+    assert interface_expert is not None
     classifier = fm.CMTClassifier(
         segments,
         SlabModel.load(),
@@ -180,33 +239,26 @@ def main() -> None:
         scale,
         depth_rate,
         fm.MohoModel.load(),
-        slab_angle_term,
+        interface_expert,
     )
-    slab_log_odds = np.array(
-        [
-            classifier.nodal_plane_contributions(*event)[fm.SLAB_ANGLE_FEATURE_NAME]
-            for event in events
-        ]
+    scores, slab_angles = _mixture_inputs(classifier, events)
+    tectonic_type = scores.argmax(axis=1)
+    crustal = temperature * log_odds
+    mixture = _mixture_probability(
+        scores, crustal, interface_expert.slab_angle_weight * slab_angles
     )
-    is_interface = np.array(
-        [
-            classifier.tectonic_type(*event) is fm.TectonicType.INTERFACE
-            for event in events
-        ]
-    )
-    print("CV accuracy/log-loss without -> with the slab angle term:")
-    without = temperature * log_odds
+    print("CV accuracy/log-loss of the crustal expert -> the mixture of experts:")
     for name, mask in (
-        ("all", np.ones_like(is_interface)),
-        ("interface", is_interface),
-        ("not interface", ~is_interface),
+        ("all", np.ones(len(events), dtype=bool)),
+        *(
+            (t.value, tectonic_type == column)
+            for column, t in enumerate(TECTONIC_TYPES)
+        ),
     ):
         print(
-            f"  {name:14s} (n={mask.sum():3d}): "
-            + " -> ".join(
-                f"{np.mean(z[:, mask] >= 0):.3f}/{_log_loss(z[:, mask]):.3f}"
-                for z in (without, without + slab_log_odds)
-            )
+            f"  {name:10s} (n={mask.sum():3d}): "
+            f"{_scores(sp.special.expit(crustal[:, mask]))}"
+            f" -> {_scores(mixture[:, mask])}"
         )
 
     if not args.no_export:
@@ -217,7 +269,7 @@ def main() -> None:
                     "feature_names": fm.NODAL_PLANE_FEATURE_NAMES,
                     "weights": weights.tolist(),
                     "temperature": {"scale": scale, "depth_rate": depth_rate},
-                    "slab_angle": slab_angle_term._asdict(),
+                    "interface_expert": interface_expert._asdict(),
                 },
                 handle,
                 indent=1,
