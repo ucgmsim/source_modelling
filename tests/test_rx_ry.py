@@ -1,4 +1,5 @@
 import warnings
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -533,7 +534,7 @@ def test_ry0_vectorised(multi_fault: bool) -> None:
         dip=90.0,
         dip_dir=90.0,
     )
-    faults: list[sources.Fault | sources.Plane] = [fault]
+    faults: Sequence[sources.Fault | sources.Plane] = [fault]
     if multi_fault:
         faults.append(
             sources.Plane.from_centroid_strike_dip(
@@ -614,3 +615,208 @@ def test_multi_trace_u_origin_at_back_of_nominal_strike() -> None:
     _, u = _gc2_t_u(trace_points, points)
 
     assert u == pytest.approx([0.0, 5.0, 25.0])
+
+
+# Reference copies of the GC2 implementations before `sources.gc2_geometry`
+# existed, to check the refactor left results unchanged.
+def _reference_fault_rx_ry(
+    fault: sources.Fault, point: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    trace = fault.trace[:, :2].reshape((-1, 2, 2))
+    point = sources.wgs_depth_to_projected(point, fault.crs)[..., :2]
+    rx, ry = gc2_distances.segment_rx_ry(trace, point)
+    trace_lengths = np.linalg.norm(trace[:, 1] - trace[:, 0], axis=-1)
+    origins = np.cumulative_sum(trace_lengths[:-1], include_initial=True)
+    t, u = gc2_distances.generalised_t_u_coordinates(trace_lengths, rx, ry, origins)
+    return t.squeeze(), u.squeeze()
+
+
+def _reference_multi_fault_traces(
+    faults: Sequence[sources.Fault | sources.Plane],
+) -> tuple[np.ndarray, np.ndarray]:
+    traces = [fault.trace[:, :2] for fault in faults]
+    trace_points = np.concatenate(traces, axis=0)
+    trace_indices = np.cumulative_sum(
+        [len(trace) for trace in traces], include_initial=True
+    )
+    return (
+        gc2_distances.strike_corrected_traces(trace_points, trace_indices),
+        trace_indices,
+    )
+
+
+def _reference_multi_fault_rx_ry(
+    faults: Sequence[sources.Fault | sources.Plane], point: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    point = sources.wgs_depth_to_projected(point[..., :2], faults[0].crs)
+    trace_points, trace_indices = _reference_multi_fault_traces(faults)
+    rx, ry = gc2_distances.segment_rx_ry(trace_points, point)
+    return gc2_distances.multi_trace_rx_ry(trace_points, trace_indices, rx, ry)
+
+
+def _reference_ry0(
+    faults: Sequence[sources.Fault | sources.Plane], point: np.ndarray
+) -> np.ndarray:
+    if len(faults) == 1:
+        _, u = faults[0].rx_ry_distance(point)
+        segments = faults[0].trace[:, :2].reshape((-1, 2, 2))
+        u_min = 0.0
+        u_max = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1).sum()
+    else:
+        _, u = _reference_multi_fault_rx_ry(faults, point)
+        trace_points, trace_indices = _reference_multi_fault_traces(faults)
+        segment_lengths, u_origins = gc2_distances.multi_trace_u_origins(
+            trace_points, trace_indices
+        )
+        u_min = u_origins.min()
+        u_max = (u_origins + segment_lengths).max()
+    ry0 = np.maximum(0.0, np.maximum(u_min - u, u - u_max))
+    return ry0.reshape(np.shape(point)[:-1])
+
+
+def _kinked_fault() -> sources.Fault:
+    return sources.Fault.from_trace_points(
+        np.array(
+            [
+                [-43.58302058, 172.64739978],
+                [-43.49297907, 172.6474],
+                [-43.44832311516278, 172.7160675056574],
+            ]
+        ),
+        dtop=0.0,
+        dbottom=10.0,
+        dip=90.0,
+        dip_dir=90.0,
+    )
+
+
+def _plane(lat: float, lon: float, strike: float) -> sources.Plane:
+    return sources.Plane.from_centroid_strike_dip(
+        np.array([lat, lon, 5.0]), 60.0, 10.0, width=5.0, strike=strike
+    )
+
+
+GC2_RUPTURES = {
+    "single plane": lambda: [_plane(-43.538, 172.6474, 0.0)],
+    "multi-segment fault": lambda: [_kinked_fault()],
+    "connected multi-fault": lambda: [
+        _kinked_fault(),
+        sources.Fault.from_trace_points(
+            np.array(
+                [
+                    [-43.44832311516278, 172.7160675056574],
+                    [-43.40, 172.80],
+                ]
+            ),
+            dtop=0.0,
+            dbottom=10.0,
+            dip=90.0,
+            dip_dir=150.0,
+        ),
+    ],
+    "disconnected multi-fault": lambda: [
+        _kinked_fault(),
+        _plane(-43.30, 172.80, 20.0),
+    ],
+    # The second plane strikes against the first and must be reversed.
+    "disconnected discordant multi-fault": lambda: [
+        _plane(-43.538, 172.6474, 0.0),
+        _plane(-43.35, 172.70, 190.0),
+        _plane(-43.15, 172.75, 15.0),
+    ],
+}
+
+
+def _gc2_points() -> np.ndarray:
+    rng = np.random.default_rng(1)
+    return np.column_stack(
+        [rng.uniform(-43.9, -42.9, 300), rng.uniform(172.3, 173.1, 300)]
+    )
+
+
+@pytest.mark.parametrize("rupture", GC2_RUPTURES)
+def test_gc2_refactor_unchanged(rupture: str) -> None:
+    """Test that rx, ry and Ry0 match the implementations before gc2_geometry."""
+    faults = GC2_RUPTURES[rupture]()
+    points = _gc2_points()
+
+    rx, ry = sources.multi_fault_rx_ry_distance(faults, points)
+    rx_ref, ry_ref = _reference_multi_fault_rx_ry(faults, points)
+    # Single faults now take the single-fault path, which agrees with the
+    # multi-trace path up to rounding.
+    assert rx == pytest.approx(rx_ref, rel=1e-9, abs=1e-6)
+    assert ry == pytest.approx(ry_ref, rel=1e-9, abs=1e-6)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        ry0 = sources.ry0_distance(faults, points)
+    np.testing.assert_array_equal(ry0, _reference_ry0(faults, points))
+
+    if len(faults) == 1 and isinstance(faults[0], sources.Fault):
+        t, u = faults[0].rx_ry_distance(points)
+        t_ref, u_ref = _reference_fault_rx_ry(faults[0], points)
+        np.testing.assert_array_equal(t, t_ref)
+        np.testing.assert_array_equal(u, u_ref)
+
+
+@pytest.mark.parametrize("rupture", GC2_RUPTURES)
+def test_gc2_geometry_reproduces_rx_ry(rupture: str) -> None:
+    """Test that the GC2 geometry reproduces the rx, ry and Ry0 of the faults."""
+    faults = GC2_RUPTURES[rupture]()
+    points = _gc2_points()
+    segments, origins, u_range = sources.gc2_geometry(faults)
+    num_segments = sum(len(fault.trace) for fault in faults) // 2
+
+    assert segments.shape == (num_segments, 2, 2)
+    assert origins.shape == (num_segments,)
+    assert u_range.shape == (2,)
+    assert u_range[0] <= origins.min()
+    assert u_range[1] >= origins.max()
+
+    projected = sources.wgs_depth_to_projected(points, faults[0].crs)[:, :2]
+    rx, ry = gc2_distances.segment_rx_ry(segments, projected)
+    lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1)
+    t, u = gc2_distances.generalised_t_u_coordinates(lengths, rx, ry, origins)
+
+    t_ref, u_ref = sources.multi_fault_rx_ry_distance(faults, points)
+    np.testing.assert_array_equal(t, t_ref)
+    np.testing.assert_array_equal(u, u_ref)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        ry0 = sources.ry0_distance(faults, points)
+    assert ry0 == pytest.approx(
+        np.maximum(0.0, np.maximum(u_range[0] - u, u - u_range[1])), abs=1e-6
+    )
+
+
+def test_gc2_geometry_single_fault_accepts_bare_fault() -> None:
+    """Test that a bare fault and a one-element list give the same geometry."""
+    fault = _kinked_fault()
+    for bare, listed in zip(
+        sources.gc2_geometry(fault), sources.gc2_geometry([fault]), strict=True
+    ):
+        np.testing.assert_array_equal(bare, listed)
+    segments, origins, u_range = sources.gc2_geometry(fault)
+    lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1)
+    assert origins == pytest.approx(
+        np.cumulative_sum(lengths[:-1], include_initial=True)
+    )
+    assert u_range == pytest.approx([0.0, lengths.sum()])
+
+
+def test_gc2_geometry_reverses_discordant_traces() -> None:
+    """Test that every segment points along the nominal strike."""
+    faults = GC2_RUPTURES["disconnected discordant multi-fault"]()
+    segments, origins, _ = sources.gc2_geometry(faults)
+    directions = segments[:, 1] - segments[:, 0]
+    nominal = directions.sum(axis=0)
+    assert np.all(directions @ nominal > 0)
+    # Origins increase along strike for this roughly collinear rupture.
+    assert np.all(np.diff(origins) > 0)
+
+
+def test_gc2_geometry_no_faults() -> None:
+    """Test that gc2_geometry rejects an empty rupture."""
+    with pytest.raises(ValueError, match="At least one fault"):
+        sources.gc2_geometry([])
