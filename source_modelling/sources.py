@@ -1772,15 +1772,14 @@ class Fault:
         ry : np.ndarray
             The generalised ry distance (in metres) between the faults and the points. Has shape (n,)
         """
-        trace = self.trace[:, :2].reshape((-1, 2, 2))
+        segments, origins, _ = gc2_geometry(self)
         point = wgs_depth_to_projected(point, self.crs)[..., :2]
 
-        rx, ry = gc2_distances.segment_rx_ry(trace, point)
-        p_start = trace[:, 0, :]
-        p_end = trace[:, 1, :]
-        trace_lengths = np.linalg.norm(p_end - p_start, axis=-1)
-        origins = np.cumulative_sum(trace_lengths[:-1], include_initial=True)
-        t, u = gc2_distances.generalised_t_u_coordinates(trace_lengths, rx, ry, origins)
+        rx, ry = gc2_distances.segment_rx_ry(segments, point)
+        segment_lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1)
+        t, u = gc2_distances.generalised_t_u_coordinates(
+            segment_lengths, rx, ry, origins
+        )
         return t.squeeze(), u.squeeze()
 
     def rx_distance(self, point: np.ndarray) -> np.ndarray:
@@ -1815,43 +1814,95 @@ class Fault:
         return self.rx_ry_distance(point)[1]
 
 
-def _multi_fault_traces(
-    faults: Sequence[Fault | Plane],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Combine the fault traces of a multi-fault rupture for GC2 calculations.
+def gc2_geometry(
+    faults: Fault | Plane | Sequence[Fault | Plane],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the GC2 geometry of a rupture.
+
+    The GC2 geometry is everything about the rupture that the GC2 (T, U)
+    coordinates and Ry0 depend on: the strike-corrected trace segments, the U
+    coordinate of the start of each segment, and the range of U covered by the
+    rupture. With it, the GC2 coordinates of a point can be evaluated without
+    reference to the faults, as `multi_fault_rx_ry_distance` and
+    `ry0_distance` do.
+
+    For a single fault, the segments are the fault's trace in order and U is
+    the distance along the trace from its first point, so the U range is
+    ``(0, L)`` where L is the trace length. For several faults, the
+    discordant traces are reversed and the U origins are shifted onto the
+    nominal strike as described in Spudich and Chiou (2015), equations
+    (11) and (12). The U range is then the extent of the traces along the U
+    axis.
 
     Parameters
     ----------
-    faults : Sequence[Fault | Plane]
-        Faults to combine.
+    faults : Fault | Plane | Sequence[Fault | Plane]
+        The fault, or faults, of the rupture. All faults must share a CRS.
 
     Returns
     -------
-    trace_points : np.ndarray
-        The projected (easting, northing) trace points of every fault,
-        with discordant traces reversed.
-    trace_indices : np.ndarray
-        The index of the start of each trace in ``trace_points``, plus the total number of points.
+    segments : np.ndarray
+        The trace segments in projected (easting, northing) coordinates, in
+        the units of the faults' CRS (metres for the default NZTM CRS). Has
+        shape (m, 2, 2) = (num_segments, segment start & end, easting &
+        northing). The segments of a discordant trace are reversed, so each
+        segment points along the rupture's nominal strike.
+    origins : np.ndarray
+        The U coordinate of the start of each segment, in the units of the
+        faults' CRS. Has shape (m,). Pass with the segment lengths and the
+        output of `gc2_distances.segment_rx_ry` to
+        `gc2_distances.generalised_t_u_coordinates` to get the GC2 (T, U)
+        coordinates of a set of points.
+    u_range : np.ndarray
+        The ``(u_min, u_max)`` range of U values spanned by the rupture, in
+        the units of the faults' CRS, with shape (2,). Ry0 is
+        ``max(0, u_min - U, U - u_max)``.
+
+    Raises
+    ------
+    ValueError
+        If the faults do not all have the same CRS, or if no faults are
+        given.
+
+    See Also
+    --------
+    multi_fault_rx_ry_distance : The GC2 (T, U) coordinates of points.
+    ry0_distance : The Ry0 distance of points.
     """
+    if isinstance(faults, (Fault, Plane)):
+        faults = [faults]
+    faults = list(faults)
+    if not faults:
+        raise ValueError("At least one fault is required.")
+    check_same_crs(*faults)
+
+    if len(faults) == 1:
+        segments = faults[0].trace[:, :2].reshape((-1, 2, 2))
+        segment_lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1)
+        origins = np.cumulative_sum(segment_lengths[:-1], include_initial=True)
+        return segments, origins, np.array([0.0, segment_lengths.sum()])
+
     traces = [fault.trace[:, :2] for fault in faults]
     trace_points = np.concatenate(traces, axis=0)
     trace_indices = np.cumulative_sum(
         [len(trace) for trace in traces], include_initial=True
     )
-    return (
-        gc2_distances.strike_corrected_traces(trace_points, trace_indices),
-        trace_indices,
+    trace_points = gc2_distances.strike_corrected_traces(trace_points, trace_indices)
+    segment_lengths, origins = gc2_distances.multi_trace_u_origins(
+        trace_points, trace_indices
     )
+    u_range = np.array([origins.min(), (origins + segment_lengths).max()])
+    return trace_points.reshape((-1, 2, 2)), origins, u_range
 
 
 def multi_fault_rx_ry_distance(
-    faults: list[Fault | Plane], point: np.ndarray
+    faults: Sequence[Fault | Plane], point: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Calculate the rx-ry distance between a set of (possibly disconnected) faults and a set of points.
 
     Parameters
     ----------
-    faults : list[Fault | Plane]
+    faults : Sequence[Fault | Plane]
         Faults to calculate distances from.
     point : np.ndarray
         Points to calculate to, has shape (n, 2).
@@ -1859,20 +1910,25 @@ def multi_fault_rx_ry_distance(
     Returns
     -------
     rx : np.ndarray
-        The generalised rx distance (in metres) between the faults and the points. Has shape (n,)
+        The generalised rx distance (in metres) between the faults and the points. Has shape (n,).
     ry : np.ndarray
-        The generalised ry distance (in metres) between the faults and the points. Has shape (n,)
+        The generalised ry distance (in metres) between the faults and the points. Has shape (n,).
 
     Raises
     ------
     ValueError
         If the faults do not all have the same CRS.
+
+    See Also
+    --------
+    gc2_geometry : The rupture geometry these distances are computed from.
     """
     crs = check_same_crs(*faults)
     point = wgs_depth_to_projected(point[..., :2], crs)
-    trace_points, trace_indices = _multi_fault_traces(faults)
-    rx, ry = gc2_distances.segment_rx_ry(trace_points, point)
-    return gc2_distances.multi_trace_rx_ry(trace_points, trace_indices, rx, ry)
+    segments, origins, _ = gc2_geometry(faults)
+    rx, ry = gc2_distances.segment_rx_ry(segments, point)
+    segment_lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1)
+    return gc2_distances.generalised_t_u_coordinates(segment_lengths, rx, ry, origins)
 
 
 def ry0_distance(
@@ -1908,17 +1964,18 @@ def ry0_distance(
     ------
     ValueError
         If the faults do not all have the same CRS.
+
+    See Also
+    --------
+    gc2_geometry : The rupture geometry, including the U range used here.
     """
     if isinstance(faults, (Fault, Plane)):
         faults = [faults]
     faults = list(faults)
-    check_same_crs(*faults)
+    _, _, (u_min, u_max) = gc2_geometry(faults)
 
     if len(faults) == 1:
         _, u = faults[0].rx_ry_distance(point)
-        segments = faults[0].trace[:, :2].reshape((-1, 2, 2))
-        u_min = 0.0
-        u_max = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=-1).sum()
     else:
         warnings.warn(
             "Ry0 is not well-defined for multi-fault ruptures."
@@ -1926,12 +1983,6 @@ def ry0_distance(
             RuntimeWarning,
         )
         _, u = multi_fault_rx_ry_distance(faults, point)
-        trace_points, trace_indices = _multi_fault_traces(faults)
-        segment_lengths, u_origins = gc2_distances.multi_trace_u_origins(
-            trace_points, trace_indices
-        )
-        u_min = u_origins.min()
-        u_max = (u_origins + segment_lengths).max()
 
     ry0 = np.maximum(0.0, np.maximum(u_min - u, u - u_max))
     return ry0.reshape(np.shape(point)[:-1])
