@@ -534,7 +534,7 @@ def test_ry0_vectorised(multi_fault: bool) -> None:
         dip=90.0,
         dip_dir=90.0,
     )
-    faults: Sequence[sources.Fault | sources.Plane] = [fault]
+    faults: list[sources.Fault | sources.Plane] = [fault]
     if multi_fault:
         faults.append(
             sources.Plane.from_centroid_strike_dip(
