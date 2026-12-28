@@ -181,90 +181,6 @@ impl<'a, R: AsRef<[usize]>, D: AsRef<[f32]>> IntoIterator for &'a CsrMatrix<R, D
     }
 }
 
-#[cfg(test)]
-mod csr_tests {
-    use super::*;
-
-    fn build(rows: &[&[f32]]) -> CsrMatrix {
-        let mut matrix = CsrMatrix::new(rows.len(), rows.iter().map(|row| row.len()).sum());
-        for row in rows {
-            matrix.add_row(0, row.iter().copied());
-        }
-        matrix
-    }
-
-    // row_ptr must be a valid scipy indptr after every add_row, not just once
-    // finalise has run.
-    fn assert_indptr_invariant(matrix: &CsrMatrix, rows: usize) {
-        assert_eq!(matrix.row_ptr.len(), rows + 1);
-        assert_eq!(matrix.row_ptr[0], 0);
-        assert_eq!(*matrix.row_ptr.last().unwrap(), matrix.data.len());
-        assert!(matrix.row_ptr.windows(2).all(|w| w[0] <= w[1]));
-    }
-
-    #[test]
-    fn empty_matrix_has_zero_rows() {
-        let matrix = build(&[]);
-        assert_indptr_invariant(&matrix, 0);
-        assert_eq!(matrix.rows().count(), 0);
-    }
-
-    #[test]
-    fn invariant_holds_after_every_add_row() {
-        let mut matrix = CsrMatrix::new(3, 6);
-        for (i, row) in [&[1.0f32, 2.0][..], &[][..], &[3.0][..]].iter().enumerate() {
-            matrix.add_row(0, row.iter().copied());
-            assert_indptr_invariant(&matrix, i + 1);
-        }
-    }
-
-    // Each row's column indices start at the point's own offset on the global
-    // timeline (floor(tinit / dt)), so rows can sit at different columns.
-    #[test]
-    fn starting_offset_shifts_column_indices() {
-        let mut matrix = CsrMatrix::new(2, 4);
-        matrix.add_row(0, [1.0f32, 2.0].into_iter());
-        matrix.add_row(1, [3.0f32, 4.0].into_iter());
-        assert_eq!(matrix.indices, vec![0, 1, 1, 2]);
-        assert_eq!(matrix.row_ptr, vec![0, 2, 4]);
-        // Widest column touched is 2, so the matrix spans 3 columns.
-        assert_eq!(matrix.indices.iter().max().copied(), Some(2));
-    }
-
-    #[test]
-    fn rows_yields_exactly_the_added_rows() {
-        let matrix = build(&[&[1.0, 2.0], &[], &[3.0]]);
-        let rows: Vec<&[f32]> = matrix.rows().collect();
-        assert_eq!(rows, vec![&[1.0f32, 2.0][..], &[][..], &[3.0][..]]);
-    }
-
-    // The bug this guards: a trailing empty phantom row, previously produced by
-    // iterating a finalised row_ptr and masked downstream by zip().
-    #[test]
-    fn finalise_does_not_change_the_rows() {
-        let mut matrix = build(&[&[1.0, 2.0], &[3.0]]);
-        let before: Vec<Vec<f32>> = matrix.rows().map(|row| row.to_vec()).collect();
-        let row_ptr_before = matrix.row_ptr.clone();
-        matrix.finalise();
-        let after: Vec<Vec<f32>> = matrix.rows().map(|row| row.to_vec()).collect();
-        assert_eq!(before, after);
-        assert_eq!(matrix.row_ptr, row_ptr_before);
-    }
-
-    #[test]
-    fn exact_size_hint_matches_rows_produced() {
-        let matrix = build(&[&[1.0, 2.0], &[], &[3.0]]);
-        let mut iter = matrix.rows();
-        for expected in (0..=3).rev() {
-            assert_eq!(iter.len(), expected);
-            assert_eq!(iter.size_hint(), (expected, Some(expected)));
-            if iter.next().is_none() {
-                break;
-            }
-        }
-    }
-}
-
 #[derive(Debug, Copy, Clone)]
 pub struct Point {
     pub lon: f32,
@@ -577,5 +493,89 @@ impl<'py> IntoPyObject<'py> for SrfFile {
             },
         )?
         .into_bound(py))
+    }
+}
+
+#[cfg(test)]
+mod csr_tests {
+    use super::*;
+
+    fn build(rows: &[&[f32]]) -> CsrMatrix {
+        let mut matrix = CsrMatrix::new(rows.len(), rows.iter().map(|row| row.len()).sum());
+        for row in rows {
+            matrix.add_row(0, row.iter().copied());
+        }
+        matrix
+    }
+
+    // row_ptr must be a valid scipy indptr after every add_row, not just once
+    // finalise has run.
+    fn assert_indptr_invariant(matrix: &CsrMatrix, rows: usize) {
+        assert_eq!(matrix.row_ptr.len(), rows + 1);
+        assert_eq!(matrix.row_ptr[0], 0);
+        assert_eq!(*matrix.row_ptr.last().unwrap(), matrix.data.len());
+        assert!(matrix.row_ptr.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn empty_matrix_has_zero_rows() {
+        let matrix = build(&[]);
+        assert_indptr_invariant(&matrix, 0);
+        assert_eq!(matrix.rows().count(), 0);
+    }
+
+    #[test]
+    fn invariant_holds_after_every_add_row() {
+        let mut matrix = CsrMatrix::new(3, 6);
+        for (i, row) in [&[1.0f32, 2.0][..], &[][..], &[3.0][..]].iter().enumerate() {
+            matrix.add_row(0, row.iter().copied());
+            assert_indptr_invariant(&matrix, i + 1);
+        }
+    }
+
+    // Each row's column indices start at the point's own offset on the global
+    // timeline (floor(tinit / dt)), so rows can sit at different columns.
+    #[test]
+    fn starting_offset_shifts_column_indices() {
+        let mut matrix = CsrMatrix::new(2, 4);
+        matrix.add_row(0, [1.0f32, 2.0].into_iter());
+        matrix.add_row(1, [3.0f32, 4.0].into_iter());
+        assert_eq!(matrix.indices, vec![0, 1, 1, 2]);
+        assert_eq!(matrix.row_ptr, vec![0, 2, 4]);
+        // Widest column touched is 2, so the matrix spans 3 columns.
+        assert_eq!(matrix.indices.iter().max().copied(), Some(2));
+    }
+
+    #[test]
+    fn rows_yields_exactly_the_added_rows() {
+        let matrix = build(&[&[1.0, 2.0], &[], &[3.0]]);
+        let rows: Vec<&[f32]> = matrix.rows().collect();
+        assert_eq!(rows, vec![&[1.0f32, 2.0][..], &[][..], &[3.0][..]]);
+    }
+
+    // The bug this guards: a trailing empty phantom row, previously produced by
+    // iterating a finalised row_ptr and masked downstream by zip().
+    #[test]
+    fn finalise_does_not_change_the_rows() {
+        let mut matrix = build(&[&[1.0, 2.0], &[3.0]]);
+        let before: Vec<Vec<f32>> = matrix.rows().map(|row| row.to_vec()).collect();
+        let row_ptr_before = matrix.row_ptr.clone();
+        matrix.finalise();
+        let after: Vec<Vec<f32>> = matrix.rows().map(|row| row.to_vec()).collect();
+        assert_eq!(before, after);
+        assert_eq!(matrix.row_ptr, row_ptr_before);
+    }
+
+    #[test]
+    fn exact_size_hint_matches_rows_produced() {
+        let matrix = build(&[&[1.0, 2.0], &[], &[3.0]]);
+        let mut iter = matrix.rows();
+        for expected in (0..=3).rev() {
+            assert_eq!(iter.len(), expected);
+            assert_eq!(iter.size_hint(), (expected, Some(expected)));
+            if iter.next().is_none() {
+                break;
+            }
+        }
     }
 }
